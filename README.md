@@ -98,6 +98,28 @@ agarre. Las revisiones de seguridad sí son las mismas del robot real: cada plan
 (brazo contra torso, etc.) y contra un mapa de alturas sacado de la profundidad (mesa, otros objetos), para la
 mano y para el objeto que carga; si algo estorba prueba trayectos más altos o se niega a moverse.
 
+### Código del robot real sin el robot (`fake_g1.py`)
+
+`fake_g1.py` envuelve la misma simulación y habla lo mismo que el G1 y su Jetson. Publica `rt/lowstate` y recibe
+`rt/lowcmd`. También usa los tópicos `rt/brainco/*` de las manos y responde como `cam_server.py`. Así
+`robot_real.py`, `check_real.py` y `agent.py --backend real` corren sin cambios contra la simulación.
+
+El fake usa el dominio DDS 1 en `lo`, como `unitree_mujoco`. El robot real usa el dominio 0. Los clientes eligen
+el dominio con `HH_DOMAIN`, que vale 0 si no se define. Un cliente en el dominio 0 no ve al fake. Si otro
+proceso ya publica `rt/lowstate` en el mismo dominio, por ejemplo un fake que quedó corriendo, el fake no arranca.
+Dos fuentes de estado mezclan sus mensajes sin ningún error.
+
+```bash
+python fake_g1.py --scene lata_caja --viewer                                   # terminal 1
+HH_DOMAIN=1 python check_real.py status --iface lo                             # terminal 2
+HH_DOMAIN=1 python agent.py --backend real --iface lo --cam-host 127.0.0.1 --arms left
+MUJOCO_GL=egl python selftest_dds.py --scene lata_caja                         # sin API: arranca su propio fake
+```
+
+El fake también es cinemático: los brazos siguen el `q` de `rt/lowcmd` exacto y no usa `kp` ni `kd`. Prueba el
+código del deploy: DDS, el límite de velocidad del publicador, las manos, el cliente de cámara y las pausas
+que esperan tu Enter. No prueba las ganancias ni la física del agarre.
+
 ## Robot real (WIP)
 
 > **En progreso.** Esto ya funciona en el G1: cámara junto al servicio del equipo, calibración de la cámara con

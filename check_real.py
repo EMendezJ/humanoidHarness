@@ -73,7 +73,8 @@ def check_status(a, kin):
     import time as _t
     from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
     from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
-    ChannelFactoryInitialize(0, a.iface)
+    from robot_real import dds_domain
+    ChannelFactoryInitialize(dds_domain(), a.iface)
     seen = dict(state=None, cmd=0)
     ChannelSubscriber("rt/lowstate", LowState_).Init(lambda m: seen.__setitem__("state", m), 10)
     ChannelSubscriber("rt/lowcmd", LowCmd_).Init(lambda m: seen.__setitem__("cmd", seen["cmd"] + 1), 10)

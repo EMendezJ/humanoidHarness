@@ -6,6 +6,7 @@ zero pose the moment it is created. This controller starts by holding the measur
 250 Hz publisher rate-limits every arm target on top of the skills' own speed limit.
 """
 import json
+import os
 import threading
 import time
 import numpy as np
@@ -27,11 +28,16 @@ PUBLISH_HZ = 250.0
 MAX_TARGET_SPEED = 1.0                   # rad/s, hard cap inside the publisher
 
 
+def dds_domain():
+    """DDS domain: 0 is the real robot. HH_DOMAIN=1 talks to fake_g1.py (sim), like unitree_mujoco."""
+    return int(os.environ.get("HH_DOMAIN", "0"))
+
+
 class RealRobot:
     def __init__(self, iface, cam_host, cam_port=55600, hands=True, arms=("left", "right")):
         """arms: sides allowed to move. A locked arm keeps the pose it had at start-up (same target,
         no torque change) and a locked hand never receives a command, whatever the layers above do."""
-        ChannelFactoryInitialize(0, iface)
+        ChannelFactoryInitialize(dds_domain(), iface)
         self._low = None
         self._lock = threading.Lock()
         self.lowstate_sub = ChannelSubscriber("rt/lowstate", LowState_)
