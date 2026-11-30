@@ -120,6 +120,28 @@ El fake también es cinemático: los brazos siguen el `q` de `rt/lowcmd` exacto 
 código del deploy: DDS, el límite de velocidad del publicador, las manos, el cliente de cámara y las pausas
 que esperan tu Enter. No prueba las ganancias ni la física del agarre.
 
+### Cuánto error aguanta el pick (`selftest_errors.py`)
+
+`selftest_errors.py` corre la prueba del oráculo con errores que tiene el robot real y la simulación no. El
+planificador sigue usando los valores nominales, como en el robot antes de calibrar. El oráculo señala el
+centro del objeto en la imagen de color, como Fable.
+
+```bash
+MUJOCO_GL=egl python selftest_errors.py --depth-shift -8          # profundidad 8 px a la izquierda del color
+MUJOCO_GL=egl python selftest_errors.py --cam-error 0,2,0,0,0,0   # cámara: rx,ry,rz en grados, tx,ty,tz en m
+MUJOCO_GL=egl python selftest_errors.py --tcp-error=-0.02,0,0     # TCP en m, marco del TCP; los negativos llevan "="
+```
+
+Cada objeto termina como OK, FAIL o MISS. FAIL significa que una revisión detectó el problema. MISS significa que
+el robot creyó que funcionó y el objeto no quedó en la charola.
+
+Resultado del 30 nov 2026, con 16 picks por configuración: no hubo ningún MISS. Con la profundidad corrida 8 px o
+más hacia la izquierda, falla el place del segundo objeto. Lo mismo pasa con 2° de error en el pitch de la cámara. La revisión
+de choques ve el objeto que ya está en la charola sobre el punto de destino y se niega a moverse. Con errores
+hacia la derecha de hasta 31 px, o de 1° y 1 cm en la cámara, todo sale bien. La simulación acepta errores del
+TCP de hasta 5 cm en horizontal, porque pega el objeto a la mano con 2 cm de holgura. Por eso no sirve para
+medir esa tolerancia.
+
 ## Robot real (WIP)
 
 > **En progreso.** Esto ya funciona en el G1: cámara junto al servicio del equipo, calibración de la cámara con
