@@ -12,7 +12,7 @@ Terms as this project uses them. Use these words in code, issues and docs.
 - Reason code: why a tool refused, such as `hand_clearance` or `unreachable`. It is `MotionError.reason`, and the
   `reason` of a `refused` error. The list is `motion.REASONS`.
 - Skill: a task step that works on its own, such as "open the lid". Verified when it succeeded in 2 unattended
-  runs. Not the same as the motion primitives.
+  runs. Agents run verified skills with the `run_skill` tool. Not the same as the motion primitives.
 - Motion primitives: `motion.py`, class `Motion`. The perception, planning and execution behind the tools:
   pixel to 3D point, grasp plan, collision checks, joint trajectory. A tool runs one of them. A refusal is a
   `MotionError` with a reason code.

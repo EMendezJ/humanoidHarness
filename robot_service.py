@@ -47,6 +47,7 @@ import zmq
 from kinematics import G1Kinematics
 from motion import Motion, MotionError, OperatorRejected, Stopped, GRASPS, WORKSPACE, annotate
 from hand_model import OPEN as HAND_OPEN, CLOSED as HAND_CLOSED
+import skill_library
 
 DEFAULT_PORT = 55620
 SPEED_CAP = {"sim": 2.0, "fake": 1.0, "real": 1.0}   # rad/s; real = robot_real.MAX_TARGET_SPEED
@@ -145,6 +146,57 @@ def _set_hand(h, a):
     return h.motion.set_hand_to(h.one_hand(a["hand"]), q6, a["object"])
 
 
+class _HostClient:
+    """ServiceClient's surface over the ToolHost itself: a skill run by the run_skill tool calls the tools
+    in-process, each with its own checks and audit record (client "skill:<name>")."""
+
+    def __init__(self, host, skill):
+        self.host, self.skill, self.backend = host, skill, host.backend
+
+    def tools(self):
+        return [t for t in self.host.tools() if t["name"] != "run_skill"]
+
+    def info(self):
+        return {"sim": self.host.sim_info}
+
+    def call(self, name, args=None):
+        if self.host.stop.is_set():
+            raise ToolError("stopped", f"se pidió detener la skill {self.skill} antes de '{name}'. Espera "
+                                       f"nuevas instrucciones.")
+        return self.host.call(name, args, client=f"skill:{self.skill}")
+
+
+def _run_skill(h, a):
+    name = a["name"]
+    skills = skill_library.verified_skills()
+    if name not in skills:
+        raise ToolError("bad_request", f"no hay una skill verificada '{name}'; hay: {sorted(skills) or 'ninguna'}")
+    try:
+        args = json.loads(a["args"] or "{}")
+    except ValueError:
+        args = None
+    if not isinstance(args, dict):
+        raise ToolError("bad_request", "'args' debe ser un objeto JSON, p. ej. '{\"color\": \"verde\"}' o '{}'")
+    if h.skill:
+        raise ToolError("bad_request", f"ya corre la skill {h.skill}")
+    h.stop.clear()
+    h.skill = name
+    try:
+        rec, exc = skill_library.run_once(skills[name], _HostClient(h, name), args, log=h.log, record=h.skill_log)
+    finally:
+        h.skill = None
+    if isinstance(exc, ToolError):
+        raise ToolError(exc.code, f"la skill {name} se detuvo: {exc.message}", exc.retry, exc.reason)
+    if not rec["ok"]:
+        raise ToolError("refused", f"la skill {name} falló: {rec['error'].splitlines()[0]}", retry=True,
+                        reason="skill_failed")
+    text = (f"La skill {name} terminó bien: {rec['calls']} llamadas en {rec['seconds']} s. Resultado: "
+            f"{json.dumps(_plain(rec['result']), ensure_ascii=False)}. {h.motion.status()}")
+    data = {"skill": name, "result": rec["result"], "seconds": rec["seconds"], "calls": rec["calls"],
+            "hands": h.motion.hands()}
+    return text, data, [h.motion.look()]
+
+
 def _camera_info(h, a):
     _, _, K = h.robot.rgbd()
     data = {"K": np.asarray(K).tolist(), "width": IMG_W, "height": IMG_H}
@@ -162,6 +214,23 @@ def _feed(h, a):
     if hasattr(h.robot, "feed_add"):
         h.robot.feed_add(a["kind"], a["text"][:4000], a["hold"])
     return "", {}, []
+
+
+def _skill_tool():
+    """run_skill, when code/ has verified skills (read when the service starts)."""
+    skills = skill_library.verified_skills()
+    if not skills:
+        return []
+    listing = " ".join(f"[{n}] {skill_library.describe(d)}" for n, d in skills.items())
+    return [Tool("run_skill", "high",
+                 "Corre una skill verificada: un programa sin IA que repite una tarea que ya funcionó, más rápido y "
+                 "sin costo de modelo. Úsala cuando la tarea o un paso de ella coincide con una skill. Si falla, "
+                 "el error dice en qué paso. Skills: " + listing,
+                 {"name": {"type": "string", "enum": sorted(skills), "description": "Nombre de la skill"},
+                  "args": {"type": "string", "maxLength": 400, "default": "{}",
+                           "description": "Argumentos de la skill como objeto JSON, p. ej. '{\"color\": \"verde\"}'; "
+                                          "'{}' para usar los de por defecto"}},
+                 ("name",), _run_skill, grid=True)]
 
 
 def tool_catalog(arms):
@@ -244,6 +313,7 @@ def tool_catalog(arms):
                                           "pulgar, pulgar, índice, medio, anular, meñique."},
               "object": {**obj, "description": "Nombre del objeto que la mano agarra al cerrar"}},
              ("position",), _set_hand, moves=True, grid=True),
+        *_skill_tool(),
         Tool("camera_info", "internal", "Matriz K de la cámara y tamaño de la imagen.", {}, (), _camera_info),
         Tool("sim_objects", "internal", "Posición real de cada objeto, solo en la simulación (pruebas).",
              {}, (), _sim_objects),
@@ -346,6 +416,8 @@ class ToolHost:
         self.motion, self.robot, self.backend = motion, motion.robot, backend
         self.unattended = unattended
         self.sim_info = None    # sim: {scene, seed, depth_shift, tcp_error}, reported by the "info" control op
+        self.skill = None       # the skill run_skill is running: one stop covers all of its motions
+        self.skill_log = True   # run_skill appends each run to code/<task>/runs.jsonl (off in tests)
         self.arms = tuple(motion.arms)
         self.catalog = tool_catalog(self.arms)
         self.operator_dir = os.path.expanduser(operator_dir) if operator_dir else None
@@ -424,7 +496,8 @@ class ToolHost:
         if not self.armed():
             raise ToolError("disarmed", "el robot está desarmado: el operador debe armarlo antes de mover. "
                                         "Espera instrucciones.")
-        self.stop.clear()
+        if self.skill is None:      # inside a skill, a stop between two motions must stop the next one too
+            self.stop.clear()
         done = threading.Event()
         if self.operator_dir:
             threading.Thread(target=self._watch_arm_switch, args=(done,), daemon=True).start()
@@ -529,6 +602,7 @@ def add_backend_args(ap):
     ap.add_argument("--scene", default="lata_vaso", help="escena de la simulación: recoger_mesa | lata_vaso | lata_caja | cilindro_azul | vacia")
     ap.add_argument("--seed", type=int, default=None, help="semilla de la escena (sim)")
     ap.add_argument("--record", help="sim: graba la sesión en este .mp4")
+    ap.add_argument("--no-skill-log", action="store_true", help="run_skill no anota en code/<task>/runs.jsonl (pruebas)")
     ap.add_argument("--depth-shift", type=int, default=0,
                     help="sim: la depth se corre PX píxeles a la derecha del color (error del robot real; 8 px ~ 1 cm)")
     ap.add_argument("--tcp-error", type=lambda t: [float(x) for x in t.split(",")],
@@ -596,6 +670,7 @@ def build_host(a, audit_dir=None):
                     log=log, arms=arms, segmenter=segmenter, stop=threading.Event())
     host = ToolHost(motion, a.backend, operator_dir=a.operator_dir, audit_dir=audit_dir, log=log,
                     unattended=a.unattended)
+    host.skill_log = not a.no_skill_log
     if a.backend == "sim":
         host.sim_info = dict(scene=a.scene, seed=a.seed, depth_shift=a.depth_shift, tcp_error=a.tcp_error)
     return host, robot.arm_q()
@@ -699,4 +774,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["robot_service"] = sys.modules["__main__"]   # one ToolError class for modules that import us
     sys.exit(main())

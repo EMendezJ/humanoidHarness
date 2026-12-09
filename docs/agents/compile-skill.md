@@ -16,8 +16,9 @@ python robot_service.py --backend sim --scene lata_vaso --seed 0 --depth-shift 8
 
 ## 1. Write the task
 
-Write `code/<task>/TASK.md`: the goal in one sentence, the arguments of the controller (for example the object
-color), what must be true at the start, and the success test.
+Write `code/<task>/TASK.md`. Start it with a line `Goal: ...` (one sentence) and a line `Arguments: ...` (for
+example the object color and its default). Agents see these two lines in the `run_skill` tool. Then write what
+must be true at the start, and the success test.
 
 Done when: the success test is a fact a tool or the simulator can show, such as "the right hand holds the can
 and the can is 5 cm higher than at the start".
@@ -82,4 +83,5 @@ change to `controller.py` starts the count from zero.
 Add `--record` to the last run of that command, so the result goes to `docs/measurements.csv`.
 
 Done when: the command prints "verificada" and every run is OK. Then tell the person the skill name, the runs,
-and what the controller does not handle.
+and what the controller does not handle. Agents can call the skill with the `run_skill` tool after the robot
+service restarts, because the service reads the verified skills when it starts.

@@ -67,6 +67,7 @@ REASONS = COLLISION_REASONS + (
     "no_depth",             # no depth data where it is needed
     "pixel_outside",        # the pixel is outside the image
     "ready_unreachable",    # the ready pose has no IK solution (start-up)
+    "skill_failed",         # a compiled skill ran but its own success test failed (run_skill)
 )
 
 

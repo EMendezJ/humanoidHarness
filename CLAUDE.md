@@ -61,7 +61,7 @@ A change to `motion.py`, `robot_service.py` or `robot_sim.py` is done when these
 
 ```bash
 python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12
-python selftest_service.py --seeds 1     # same through the service, plus stop, switch and low-level tools: 19/19
+python selftest_service.py --seeds 1     # same through the service, plus stop, switch, low-level tools and run_skill: 24/24
 ```
 
 A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).

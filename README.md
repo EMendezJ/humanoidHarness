@@ -162,7 +162,8 @@ MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
 
 Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `find_objects`, `pick`, `place` y `home`.
 `find_objects` encuentra los objetos que sobresalen de la mesa y da su píxel, posición 3D, alto, ancho y color, sin
-que nadie señale un píxel. Las de bajo nivel son estas:
+que nadie señale un píxel. `run_skill` corre una skill verificada de `code/` (aparece solo si hay alguna). Las de
+bajo nivel son estas:
 
 - `joint_state` lee los ángulos de los brazos, la pose del punto de la herramienta en el marco de la pelvis, los
   dedos y qué sostiene cada mano.

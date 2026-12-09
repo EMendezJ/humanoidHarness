@@ -107,6 +107,43 @@ def checks(port, backend, scene, kin):
     return out
 
 
+def skill_checks(port, scene):
+    """run_skill with the verified skill code/pick_can: it lifts the can; a stop or a failed skill comes back
+    as the right error. Sim only, and not logged in runs.jsonl."""
+    out = []
+    svc = Service(port, "sim", scene, 0, 0.3, extra=["--no-skill-log"])
+    try:
+        c = svc.client
+        if "run_skill" not in {t["name"] for t in c.tools()}:
+            return [("run_skill", False, "no aparece: code/pick_can no está verificada")]
+        z0 = truth(svc)["lata_verde"][2]
+        r = c.call("run_skill", {"name": "pick_can"})
+        z1 = truth(svc)["lata_verde"][2]
+        out.append(("run_skill pick_can", z1 > z0 + 0.05 and bool(r.data["hands"]["right"]["held"]),
+                    f"la lata subió {(z1 - z0) * 100:.0f} cm; {r.data['calls']} llamadas en {r.data['seconds']} s"))
+        # The held can is no longer on the table, so find_objects does not see it: the skill fails cleanly.
+        ok, info = expect(lambda: c.call("run_skill", {"name": "pick_can"}), "refused", "skill_failed")
+        out.append(("run_skill con la lata ya en la mano", ok, info))
+        ok, info = expect(lambda: c.call("run_skill", {"name": "no_existe"}), "bad_request")
+        out.append(("run_skill desconocida", ok, info))
+    finally:
+        svc.close()
+    svc = Service(port, "sim", scene, 0, 0.3, extra=["--no-skill-log", "--realtime"])
+    try:
+        c = svc.client
+        ok, info = expect(lambda: c.call("run_skill", {"name": "pick_can", "args": '{"color": "morado"}'}),
+                          "refused", "skill_failed")
+        out.append(("run_skill que falla", ok, info))
+        stopper = threading.Timer(4.0, c.stop)
+        stopper.start()
+        ok, info = expect(lambda: c.call("run_skill", {"name": "pick_can"}), "stopped")
+        stopper.cancel()
+        out.append(("stop a media skill", ok, info))
+    finally:
+        svc.close()
+    return out
+
+
 def lowlevel(port, backend, scene, kin):
     """The low-level tools: reads, refusals, and a pick built from move_tcp and set_hand."""
     out = []
@@ -177,12 +214,13 @@ def main():
     ap.add_argument("--backend", default="sim", choices=["sim", "fake"])
     ap.add_argument("--port", type=int, default=55630)
     ap.add_argument("--only-lowlevel", action="store_true", help="solo las herramientas de bajo nivel")
+    ap.add_argument("--only-skills", action="store_true", help="solo run_skill (sim)")
     a = ap.parse_args()
     kin = G1Kinematics()
     scenes = a.scenes.split(",") if a.scenes else [s for s in SCENES if SCENES[s]]
     seeds = range(a.seeds) if a.backend == "sim" else [None]   # fake_g1 has no seed option
     total = ok = 0
-    if a.only_lowlevel:
+    if a.only_lowlevel or a.only_skills:
         scenes, seeds = scenes[:1], []
     for scene in scenes:
         for seed in seeds:
@@ -195,7 +233,13 @@ def main():
                 total += 1
                 ok += inside
                 print(f"{scene} seed {seed} {name:16s} {'OK ' if inside else 'FAIL'} {info}", flush=True)
-    for name, passed, info in ([] if a.only_lowlevel else checks(a.port, a.backend, scenes[0], kin)) + lowlevel(a.port, a.backend, scenes[0], kin):
+    extra_checks = []
+    if not a.only_skills:
+        extra_checks += [] if a.only_lowlevel else checks(a.port, a.backend, scenes[0], kin)
+        extra_checks += lowlevel(a.port, a.backend, scenes[0], kin)
+    if a.backend == "sim" and not a.only_lowlevel:
+        extra_checks += skill_checks(a.port, "lata_vaso")
+    for name, passed, info in extra_checks:
         total += 1
         ok += passed
         print(f"chequeo {name:24s} {'OK ' if passed else 'FAIL'} {info}", flush=True)

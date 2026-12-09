@@ -105,8 +105,12 @@ Status of steps 3 to 5: built. The agent follows `docs/agents/compile-skill.md` 
 `code/<task>/runs.jsonl`, and calls a skill verified after 2 successful unattended runs of the same
 `controller.py`. `--verify` starts a sim service per scene and seed, with 8 px of depth error by default
 (`robot_service.py --depth-shift`). The library is `code/`, kept in git. Claude Code (Sonnet, 12 turns, $0.30)
-compiled `code/pick_can` through MCP, and it passed 4 of 4 runs in `lata_vaso` and `lata_caja`. Still open: an
-agent calling a verified skill as a tool, and a task of more than one step.
+compiled `code/pick_can` through MCP, and it passed 4 of 4 runs in `lata_vaso` and `lata_caja`. The service tool
+`run_skill` runs any verified skill for an agent, in-process, with the same checks, stop and audit per inner
+call (`selftest_service.py`: 5 checks). Claude Code put the can in the tray with `run_skill pick_can` + `place`
+($0.12). Asked without naming the skill, it used `pick` directly, because `pick_can` is one `pick`: skills pay off
+when they hold several calls. Still open: a skill of more than one step, and a new skill appears only after a
+service restart.
 
 ### 3.4 FreeHand in a container (about half a day)
 
