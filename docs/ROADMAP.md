@@ -58,6 +58,8 @@ comes first. Nobody has measured whether the Revo2 grip is strong enough for a r
 
 ### First real pick (lab day)
 
+Issue #1.
+
 The biggest risk in the project: no part of the robot layer has run on the real G1 yet. Follow README, "Robot
 real (WIP)", with `agent.py --service` and one arm. Before it, test the hand alone: with
 `check_real.py hand --side left`, close the real hand on a can placed at the tool point, and watch whether the
@@ -67,6 +69,8 @@ model or the closing sequence is wrong.
 Done when: one can picked and placed on the real G1, with each attempt and failure cause written down.
 
 ### 3.3 Memory and verified skills (about 2 days)
+
+Issue #2.
 
 1. Read HomeBody's skill and memory design (Stanford-TML/homebody), about 2 hours. Write down what fits the
    Revo2 and a robot on a crane, what does not, and how HomeBody gives SAM2 its start point without an agent.
@@ -91,12 +95,16 @@ error, and finds the can with `find_objects` (no fixed pixels in the code).
 
 ### 3.4 FreeHand in a container (about half a day)
 
+Issue #3.
+
 Run microsoft/FreeHand in a container whose only MCP server is `robot_mcp.py`. It has no DDS access and no path
 to the operator folder.
 
 Done when: FreeHand does the can pick in sim through the service.
 
 ### 3.5 Comparison in sim (about 1 day)
+
+Issue #4, blocked by #2 and #3.
 
 Compare `agent.py` with Fable, Claude Code through MCP, FreeHand, and compiled controllers. Same scenes, same
 model where possible, several runs each. Measure success rate, cost per task, time per task and how often the
@@ -107,10 +115,14 @@ Done when: a results table with at least 8 runs per system and scene, written in
 
 ### 3.6 New architecture on the real robot
 
+Issue #5, blocked by #1.
+
 Starts only after the first real pick works with `agent.py`, because that pick proves the robot layer that
 the new architecture depends on.
 
 ### Laundry stage 1
+
+Issue #6, blocked by #2.
 
 New scene in `robot_sim.py` (hinge, button, basket), a pinch grasp tool for soft objects (thumb and index on a
 cloth corner; today's `pick` assumes a rigid upright object), and the open, close and press skills made with
