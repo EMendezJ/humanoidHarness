@@ -50,6 +50,8 @@ Dentro de `pick`, siguiendo a HomeBody (Stanford TML):
 | `aruco.py` | detección de ArUco/AprilTag (diccionario automático), pose 3D por profundidad y por PnP |
 | `calib.py` | calibración de la cámara de la cabeza con un ArUco en el dorso de la mano (convención de HomeBody) |
 | `hh.sh`, `start_cam.sh`, `stop_cam.sh`, `start_seg.sh` | arranque en la Jetson del G1 |
+| `measurements.py` | registro de costo y tiempo para reportes en `docs/measurements.csv`; ver `docs/MEASUREMENTS.md` |
+| `run_skill.py` | corre y verifica skills compiladas (`code/<tarea>/controller.py`, sin IA); ver `docs/agents/compile-skill.md` |
 | `selftest_sim.py` | prueba sin API: un oráculo señala los objetos y usa las mismas herramientas |
 
 ## Instalación
@@ -158,8 +160,9 @@ MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
 
 #### Herramientas del servicio
 
-Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `pick`, `place` y `home`. Las de bajo nivel
-son estas:
+Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `find_objects`, `pick`, `place` y `home`.
+`find_objects` encuentra los objetos que sobresalen de la mesa y da su píxel, posición 3D, alto, ancho y color, sin
+que nadie señale un píxel. Las de bajo nivel son estas:
 
 - `joint_state` lee los ángulos de los brazos, la pose del punto de la herramienta en el marco de la pelvis, los
   dedos y qué sostiene cada mano.
@@ -319,9 +322,19 @@ solo ve el frente), el radio y la altura. Antes de bajar vuelve a mirar desde la
 se movió menos de 4 cm corrige el agarre, y si se movió más, aborta. Al levantar revisa que su lugar en la mesa
 haya quedado vacío. Sin el servidor, el pick usa la profundidad alrededor del clic como antes.
 
+Para crear `.venv-seg` en la laptop (GPU RTX 50, CUDA 12.8):
+
+```bash
+python3 -m venv .venv-seg
+.venv-seg/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+.venv-seg/bin/pip install sam2 opencv-python-headless pyzmq numpy
+mkdir -p .cache/models && wget -O .cache/models/sam2.1_hiera_tiny.pt \
+    https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt
+```
+
 ```bash
 ssh -t unitree@<jetson> '~/humanoidHarness/start_seg.sh'      # Jetson: CPU, núcleos 3-7, ~4 s por máscara
-.venv-seg/bin/python segment.py serve --device cuda             # laptop con GPU (sim): ~0.1 s
+.venv-seg/bin/python segment.py serve --device cuda             # laptop con GPU (sim): ~0.03 s
 ```
 
 `hh.sh` usa `HH_SEG_HOST=127.0.0.1`. El agente pregunta al arrancar si el servidor responde; si no responde,

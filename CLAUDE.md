@@ -22,7 +22,8 @@ The final proof is a table-top laundry task. See `docs/ROADMAP.md`.
 
 1. Robot service (`robot_service.py`): the only process that commands the robot. It owns every safety
    limit: workspace box, joint speed cap, collision checks, the operator's arm switch, stop and audit log.
-2. Workspace (task 3.3, not built yet): memory, verified skills and compiled controllers.
+2. Workspace: exploration notes in `memory/`, compiled skills in `code/<task>/controller.py`, run and
+   verified by `run_skill.py`.
 3. Agent: `agent.py` (Fable 5.2, fixed tools, no file access) or any MCP agent through `robot_mcp.py`
    (Claude Code today, FreeHand later).
 
@@ -63,8 +64,21 @@ python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12
 python selftest_service.py --seeds 1     # same through the service, plus stop, switch and low-level tools: 19/19
 ```
 
+A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).
+
 Other tests: `selftest_errors.py` (calibration error tolerance), `selftest_dds.py` and
 `selftest_service.py --backend fake` (real-robot code against `fake_g1.py` over DDS).
+
+## Measurements
+
+After a run that measures cost, time or success rate (an agent run, a skill verification, a perception
+benchmark), add a row to `docs/measurements.csv` with `measurements.py`. See `docs/MEASUREMENTS.md`.
+
+## Compiling skills
+
+When a person asks you to teach the robot a task or make it a skill, follow `docs/agents/compile-skill.md`.
+Skills live in `code/<task>/`, exploration notes in `memory/<task>.md`, and `python run_skill.py --status`
+lists them.
 
 ## Agent skills
 

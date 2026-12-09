@@ -36,6 +36,15 @@ STEP = 0.02          # Cartesian step for straight-line segments
 WORKSPACE = dict(x=(0.12, 0.45), y=(-0.35, 0.35), z=(-0.15, 0.35))   # TCP box, pelvis frame
 READY_TCP = {"left": (0.14, 0.22, 0.22), "right": (0.14, -0.22, 0.22)}  # hands up, outside the view
 CTRL_HZ = 50.0
+# find_objects: an object is a group of depth points standing out of the support surface.
+FIND_REGION = dict(x=(0.10, 0.70), y=(-0.50, 0.50))  # table area searched, pelvis frame (wider than WORKSPACE)
+FIND_MIN_H = 0.025    # m above the support; the plate rim is 1.5 cm, so the plate is not an object
+FIND_MAX_H = 0.40     # m above the support; higher points are not on the table
+FIND_CELL = 0.01      # m, grid cell for grouping points in the table plane; a 1.5 cm gap splits two objects
+FIND_MIN_PTS = 30     # smaller groups (cloud step 3) are noise
+SAM_MAX_AREA = 0.25   # a SAM2 mask over this fraction of the image is background: keep the depth group
+# OpenCV hue (0-180) upper bounds of the colour names in find_objects, after the grey test.
+HUE_NAMES = ((8, "rojo"), (22, "naranja"), (35, "amarillo"), (85, "verde"), (130, "azul"), (165, "morado"), (180, "rojo"))
 
 
 # Reason codes of MotionError: what refused a motion or a measurement. Code (controllers, tests, the
@@ -246,12 +255,16 @@ class Motion:
         return float(np.median(d))
 
     def _cloud(self, depth, K, step=3):
+        return self._cloud_uv(depth, K, step)[0]
+
+    def _cloud_uv(self, depth, K, step=3):
+        """Pelvis-frame points of every STEP-th valid depth pixel, and their pixel columns and rows."""
         d = depth[::step, ::step]
         vv, uu = np.mgrid[0:depth.shape[0]:step, 0:depth.shape[1]:step]
         m = (d > 0.1) & (d < 2.5)
         z = d[m]
         pc = np.stack([(uu[m] - K[0, 2]) / K[0, 0] * z, (vv[m] - K[1, 2]) / K[1, 1] * z, z], 1)
-        return (self.kin.T_cam.rotation @ pc.T).T + self.kin.T_cam.translation
+        return (self.kin.T_cam.rotation @ pc.T).T + self.kin.T_cam.translation, uu[m], vv[m]
 
     def _arm_samples(self):
         """(points, radius) covering both arms (shoulder to wrist, 9 cm) and the whole hand surface
@@ -294,6 +307,10 @@ class Motion:
     def _without_arms(self, pts):
         """Drop the robot's own arms and hands, and any object hanging from a hand (held from its top, it
         reaches well below the hand)."""
+        return pts[self._not_arm(pts)]
+
+    def _not_arm(self, pts):
+        """Boolean per point: False on the robot's arms, hands and carried objects (see _without_arms)."""
         keep = np.ones(len(pts), bool)
         for centres, radius in self._arm_samples():
             for c in centres:
@@ -305,7 +322,7 @@ class Motion:
                 below = self.held[side]["below"]
                 keep &= ~((np.hypot(pts[:, 0] - tcp[0], pts[:, 1] - tcp[1]) < CARRIED_RADIUS + 0.03)
                           & (pts[:, 2] > tcp[2] - below - 0.02) & (pts[:, 2] < tcp[2] + 0.02))
-        return pts[keep]
+        return keep
 
     def _object_geometry(self, pts, support):
         """Upright object from its visible points: centre (x, y), radius, top. The camera sees only the
@@ -333,6 +350,74 @@ class Motion:
         if mask is None or score < 0.5:
             return None, None
         return mask, self._object_geometry(self._without_arms(self._mask_points(mask, depth, K)), support)
+
+    def _support_plane(self, pts):
+        """Height of the largest horizontal surface in pts: the fullest 5 mm height bin, refined."""
+        z = pts[:, 2]
+        bins = np.arange(z.min(), z.max() + 0.01, 0.005)
+        if len(z) < 200 or len(bins) < 2:
+            raise MotionError("no_depth", "la cámara no ve la mesa")
+        hist, edges = np.histogram(z, bins)
+        z0 = edges[np.argmax(hist)] + 0.0025
+        return float(np.median(z[np.abs(z - z0) < 0.01]))
+
+    @staticmethod
+    def _color_name(rgb_mean):
+        hsv = cv2.cvtColor(np.uint8([[np.clip(rgb_mean, 0, 255)]]), cv2.COLOR_RGB2HSV)[0, 0]
+        h, s, v = int(hsv[0]), hsv[1] / 255, hsv[2] / 255
+        if s < 0.25:
+            return "blanco" if v > 0.75 else "negro" if v < 0.25 else "gris"
+        return next(name for top, name in HUE_NAMES if h < top)
+
+    def _find(self, rgb, depth, K):
+        """Objects on the table: [{pixel, mask, geometry, support, source}], left to right in the image.
+        Step 1 groups the depth points above the support surface in a grid on the table plane. Step 2
+        gives each group's central pixel to SAM2 as its start point (only with a segmenter); a SAM2 mask
+        that is too large or flat is ignored and the group itself stays the mask."""
+        if depth is None:
+            raise MotionError("no_depth", "find_objects necesita la imagen de profundidad")
+        pts, uu, vv = self._cloud_uv(depth, K)
+        inside = ((pts[:, 0] > FIND_REGION["x"][0]) & (pts[:, 0] < FIND_REGION["x"][1])
+                  & (pts[:, 1] > FIND_REGION["y"][0]) & (pts[:, 1] < FIND_REGION["y"][1]))
+        pts, uu, vv = pts[inside], uu[inside], vv[inside]
+        keep = self._not_arm(pts)
+        pts, uu, vv = pts[keep], uu[keep], vv[keep]
+        support = self._support_plane(pts)
+        up = (pts[:, 2] > support + FIND_MIN_H) & (pts[:, 2] < support + FIND_MAX_H)
+        pts, uu, vv = pts[up], uu[up], vv[up]
+        if not len(pts):
+            return [], support
+        gx = ((pts[:, 0] - FIND_REGION["x"][0]) / FIND_CELL).astype(int)
+        gy = ((pts[:, 1] - FIND_REGION["y"][0]) / FIND_CELL).astype(int)
+        grid = np.zeros((gx.max() + 1, gy.max() + 1), np.uint8)
+        grid[gx, gy] = 1
+        _, lab = cv2.connectedComponents(grid, connectivity=8)
+        group = lab[gx, gy]
+        h, w = depth.shape
+        found = []
+        for g in np.unique(group):
+            sel = group == g
+            if sel.sum() < FIND_MIN_PTS:
+                continue
+            gu, gv = uu[sel], vv[sel]
+            mask = np.zeros((h, w), np.uint8)
+            mask[gv, gu] = 1
+            mask = cv2.morphologyEx(cv2.dilate(mask, np.ones((3, 3), np.uint8)), cv2.MORPH_CLOSE,
+                                    np.ones((7, 7), np.uint8)) > 0
+            i = np.argmin(np.hypot(gu - np.median(gu), gv - np.median(gv)))
+            u, v = int(gu[i]), int(gv[i])
+            geom, source = self._object_geometry(pts[sel], support), "depth"
+            if self.segmenter is not None:
+                sam, score = self.segmenter.mask(rgb, u, v)
+                if sam is not None and score >= 0.5 and sam.mean() < SAM_MAX_AREA:
+                    sam_geom = self._object_geometry(self._without_arms(self._mask_points(sam, depth, K)), support)
+                    if sam_geom is not None and sam_geom["top"] > support + FIND_MIN_H:
+                        mask, geom, source = sam, sam_geom, "sam2"
+            if geom is None:
+                continue
+            found.append(dict(pixel=(u, v), mask=mask, geom=geom, source=source))
+        found.sort(key=lambda o: o["pixel"][0])
+        return found, support
 
     # ================================================================ planning
     def _in_workspace(self, p):
@@ -574,6 +659,45 @@ class Motion:
                     support_z=support, object_height_m=top - support,
                     reachable={side: err < POS_TOL for side, err in reach.items()})
         return text, data, [crop]
+
+    def find_objects(self, text=""):
+        """Every object standing on the table, numbered left to right in the image. TEXT (optional, e.g.
+        "lata verde") marks the objects whose colour name it contains."""
+        t0 = time.time()
+        rgb, depth, K = self._frame()
+        found, support = self._find(rgb, depth, K)
+        words = set(text.lower().split())
+        img = rgb.copy()
+        objects, lines = [], []
+        for n, o in enumerate(found, 1):
+            g, mask = o["geom"], o["mask"]
+            core = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            color = rgb[core if core.any() else mask].reshape(-1, 3).mean(0)
+            name = self._color_name(color)
+            vs, us = np.nonzero(mask)
+            box = [int(us.min()), int(vs.min()), int(us.max()), int(vs.max())]
+            height = g["top"] - support
+            grasp_p = np.array([g["center"][0], g["center"][1], max(g["top"], support + MIN_GRASP_H)])
+            reach = self.reach(grasp_p)
+            objects.append(dict(
+                id=n, pixel=list(o["pixel"]), bbox=box, area_px=int(mask.sum()), source=o["source"],
+                position=[g["center"][0], g["center"][1], support + height / 2], top_z=g["top"],
+                height_m=height, width_m=2 * g["radius"], color=name, color_rgb=[int(c) for c in color],
+                match=name in words, reachable={side: err < POS_TOL for side, err in reach.items()}))
+            cv2.rectangle(img, tuple(box[:2]), tuple(box[2:]), (255, 0, 255), 1)
+            cv2.putText(img, str(n), (box[0], max(12, box[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 0, 255), 1, cv2.LINE_AA)
+            lines.append(f"{n}. {name}{' (coincide)' if name in words else ''}: píxel ({o['pixel'][0]}, "
+                         f"{o['pixel'][1]}), adelante {g['center'][0]:.3f} m, lateral {g['center'][1]:+.3f} m, "
+                         f"~{height * 100:.0f} cm de alto y ~{2 * g['radius'] * 100:.0f} cm de ancho, "
+                         f"alcanzable con mano {self._reach_text(reach)}.")
+        seconds = time.time() - t0
+        head = (f"{len(objects)} objeto(s) sobre la mesa (apoyo a {support:+.3f} m), de izquierda a derecha en "
+                f"la imagen" if objects else f"No veo objetos sobre la mesa (apoyo a {support:+.3f} m)")
+        text_out = head + (":\n" + "\n".join(lines) if lines else ".") + (
+            " Los objetos de menos de 2.5 cm de alto (ropa plana, el plato) no aparecen.")
+        return text_out, dict(objects=objects, support_z=support, seconds=seconds,
+                              segmenter=self.segmenter is not None), [img]
 
     def pick(self, u, v, hand="auto", name="objeto", grasp="arriba"):
         mode = grasp

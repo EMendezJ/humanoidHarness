@@ -6,6 +6,12 @@
 """
 import base64
 import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 
 import cv2
 import numpy as np
@@ -94,3 +100,47 @@ class ServiceClient:
 
     def close(self):
         self.sock.close(linger=0)
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class LocalService:
+    """robot_service.py in a child process (sim or fake, unattended), armed through its operator folder.
+    For tests and skill verification. self.client is a connected ServiceClient."""
+
+    def __init__(self, port, backend, scene, seed, speed, extra=(), armed=True):
+        self.op_dir = tempfile.mkdtemp(prefix="hh_operator_")
+        if armed:
+            open(os.path.join(self.op_dir, "armed"), "w").close()
+        cmd = [sys.executable, os.path.join(HERE, "robot_service.py"), "--backend", backend, "--port", str(port),
+               "--speed", str(speed), "--operator-dir", self.op_dir, "--auto", "--unattended", *extra]
+        if backend == "sim":
+            cmd += ["--scene", scene, "--seed", str(seed)]
+        self.fake = None
+        if backend == "fake":
+            self.fake = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_g1.py"), "--scene", scene], cwd=HERE)
+        self.proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.DEVNULL)
+        t0 = time.time()
+        while True:
+            try:
+                self.client = ServiceClient("127.0.0.1", port, client="selftest", control_timeout_ms=1000)
+                break
+            except ToolError:
+                if self.proc.poll() is not None or time.time() - t0 > 120:
+                    self.close()
+                    raise RuntimeError("robot_service.py no arrancó")
+                time.sleep(0.5)
+
+    def disarm(self):
+        os.remove(os.path.join(self.op_dir, "armed"))
+
+    def close(self):
+        for p in (self.proc, self.fake):
+            if p is None or p.poll() is not None:
+                continue
+            p.send_signal(signal.SIGINT)
+            try:
+                p.wait(15)
+            except subprocess.TimeoutExpired:
+                p.kill()

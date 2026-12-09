@@ -20,10 +20,9 @@ Each object ends as:
 import argparse
 import numpy as np
 import mujoco
-import pinocchio as pin
 
 from kinematics import G1Kinematics, project
-from robot_sim import SimRobot, SCENES, TRAY_XY, TRAY_HALF
+from robot_sim import SimRobot, SCENES, TRAY_XY, TRAY_HALF, inject_errors
 from motion import Motion, MotionError
 
 SPOTS = [(-0.025, -0.045), (0.022, 0.03)]     # a free spot in the tray per object, as in selftest_sim
@@ -52,30 +51,10 @@ def click(robot, body):
     return int(np.median(u)), int(np.median(v))
 
 
-def inject(robot, depth_shift=0, tcp_error=None):
-    """Errors the planner does not know about (the camera error goes in SimRobot's constructor)."""
-    if tcp_error is not None:
-        # Where the hand really grasps and carries from: the model's TCP plus the error, in the TCP frame.
-        nominal, off = robot._tcp_world, pin.SE3(np.eye(3), np.asarray(tcp_error, float))
-        robot._tcp_world = lambda side: nominal(side) * off
-    if depth_shift:
-        rgbd, k = robot.rgbd, int(depth_shift)
-
-        def shifted():
-            rgb, depth, K = rgbd()
-            out = np.zeros_like(depth)            # pixels with no depth, like the RealSense
-            if k > 0:
-                out[:, k:] = depth[:, :-k]
-            else:
-                out[:, :k] = depth[:, -k:]
-            return rgb, out, K
-        robot.rgbd = shifted
-
-
 def run(seed, scene, depth_shift=0, tcp_error=None, cam_error=None, grasp="arriba"):
     kin = G1Kinematics()
     robot = SimRobot(kin, seed=seed, scene=scene, cam_error=cam_error)
-    inject(robot, depth_shift, tcp_error)
+    inject_errors(robot, depth_shift, tcp_error)
     motion = Motion(robot, kin, max_qd=0.5, log=lambda s: None)
     motion.home()
     tray_px = click(robot, "tray")

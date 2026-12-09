@@ -377,3 +377,25 @@ class SimRobot:
             d.qpos[a:a + 3] = T.translation
             d.qpos[a + 3:a + 7] = pin.Quaternion(T.rotation).coeffs()[[3, 0, 1, 2]]
             d.qvel[v:v + 6] = 0.0
+
+
+def inject_errors(robot, depth_shift=0, tcp_error=None):
+    """Errors of the real robot that the planner does not know about (the camera error goes in SimRobot's
+    constructor). depth_shift: the depth image moves PX pixels right of the colour image. tcp_error: the real
+    tool point sits (dx, dy, dz) m from the model's, in the TCP frame."""
+    if tcp_error is not None:
+        # Where the hand really grasps and carries from: the model's TCP plus the error, in the TCP frame.
+        nominal, off = robot._tcp_world, pin.SE3(np.eye(3), np.asarray(tcp_error, float))
+        robot._tcp_world = lambda side: nominal(side) * off
+    if depth_shift:
+        rgbd, k = robot.rgbd, int(depth_shift)
+
+        def shifted():
+            rgb, depth, K = rgbd()
+            out = np.zeros_like(depth)            # pixels with no depth, like the RealSense
+            if k > 0:
+                out[:, k:] = depth[:, :-k]
+            else:
+                out[:, :k] = depth[:, -k:]
+            return rgb, out, K
+        robot.rgbd = shifted

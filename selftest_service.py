@@ -13,11 +13,7 @@ robot_service.py in its own process, plus the service's own checks.
     MUJOCO_GL=egl python selftest_service.py [--seeds 2] [--scenes lata_caja] [--backend sim|fake]
 """
 import argparse
-import os
-import signal
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -26,50 +22,9 @@ import numpy as np
 from kinematics import G1Kinematics, project
 from robot_service import ToolError
 from robot_sim import SCENES, TRAY_XY, TRAY_HALF
-from service_client import ServiceClient
+from service_client import LocalService as Service
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 SPOTS = [(-0.025, -0.045), (0.022, 0.03)]     # a free spot in the tray per object, as in selftest_sim
-
-
-class Service:
-    """robot_service.py in a child process, armed through its operator folder."""
-
-    def __init__(self, port, backend, scene, seed, speed, extra=(), armed=True):
-        self.op_dir = tempfile.mkdtemp(prefix="hh_operator_")
-        if armed:
-            open(os.path.join(self.op_dir, "armed"), "w").close()
-        cmd = [sys.executable, os.path.join(HERE, "robot_service.py"), "--backend", backend, "--port", str(port),
-               "--speed", str(speed), "--operator-dir", self.op_dir, "--auto", "--unattended", *extra]
-        if backend == "sim":
-            cmd += ["--scene", scene, "--seed", str(seed)]
-        self.fake = None
-        if backend == "fake":
-            self.fake = subprocess.Popen([sys.executable, os.path.join(HERE, "fake_g1.py"), "--scene", scene], cwd=HERE)
-        self.proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.DEVNULL)
-        t0 = time.time()
-        while True:
-            try:
-                self.client = ServiceClient("127.0.0.1", port, client="selftest", control_timeout_ms=1000)
-                break
-            except ToolError:
-                if self.proc.poll() is not None or time.time() - t0 > 120:
-                    self.close()
-                    raise RuntimeError("robot_service.py no arrancó")
-                time.sleep(0.5)
-
-    def disarm(self):
-        os.remove(os.path.join(self.op_dir, "armed"))
-
-    def close(self):
-        for p in (self.proc, self.fake):
-            if p is None or p.poll() is not None:
-                continue
-            p.send_signal(signal.SIGINT)
-            try:
-                p.wait(15)
-            except subprocess.TimeoutExpired:
-                p.kill()
 
 
 def truth(svc, cam_port=55600):

@@ -4,7 +4,7 @@ Terms as this project uses them. Use these words in code, issues and docs.
 
 - Robot service: `robot_service.py`, the one process that commands the robot and owns the safety limits.
 - Tool: one call that the robot service accepts, such as `pick` or `move_tcp`. High-level tools (`look`,
-  `inspect_point`, `pick`, `place`, `home`, `status`) plan the motion themselves. Low-level tools
+  `inspect_point`, `find_objects`, `pick`, `place`, `home`, `status`) plan the motion themselves. Low-level tools
   (`joint_state`, `depth`, `move_tcp`, `set_hand`) give direct control, with the same checks. Each tool is
   declared once, in `tool_catalog()` in `robot_service.py`.
 - Tool result: what every tool returns. `text` is Spanish for agents, `data` holds the same facts as JSON values
@@ -17,7 +17,7 @@ Terms as this project uses them. Use these words in code, issues and docs.
   pixel to 3D point, grasp plan, collision checks, joint trajectory. A tool runs one of them. A refusal is a
   `MotionError` with a reason code.
 - Controller: `code/<task>/controller.py`, a compiled skill. Plain Python that calls only service tools, with
-  no AI.
+  no AI. `run_skill.py` runs and verifies it.
 - Agent: the model that chooses tools: Fable in `agent.py`, or an MCP agent such as Claude Code or FreeHand.
 - Backend: what the service drives. `sim` (MuJoCo in the service process), `fake` (`robot_real.py` over DDS to
   `fake_g1.py`), `real` (the G1).

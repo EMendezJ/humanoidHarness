@@ -108,6 +108,10 @@ def _inspect_point(h, a):
     return h.motion.inspect_point(a["x"], a["y"])
 
 
+def _find_objects(h, a):
+    return h.motion.find_objects(a["text"])
+
+
 def _pick(h, a):
     return h.motion.pick(a["x"], a["y"], a["hand"], a["object"], a["grasp"])
 
@@ -185,6 +189,14 @@ def tool_catalog(arms):
              "Muestra un recorte ampliado x3 alrededor de un píxel, con una cruz, y dice su posición 3D en el marco "
              "de la pelvis, la altura del objeto y qué mano lo alcanza. No mueve el robot.",
              xy, ("x", "y"), _inspect_point),
+        Tool("find_objects", "high",
+             "Busca los objetos que sobresalen de la mesa (2.5 cm o más) y los numera de izquierda a derecha. Para "
+             "cada uno da el píxel para pick, la posición 3D, el alto, el ancho, el color y qué mano lo alcanza. "
+             "La foto marca cada objeto con su número. No mueve el robot.",
+             {"text": {"type": "string", "maxLength": 80, "default": "",
+                       "description": "Opcional: descripción del objeto buscado, p. ej. 'lata verde'. Marca los "
+                                      "objetos de ese color como 'coincide'."}},
+             (), _find_objects, grid=True),
         Tool("pick", "high",
              "Agarra el objeto que está en ese píxel: abre la mano, la lleva sobre el objeto, cierra y lo levanta "
              "10 a 20 cm (más si hay objetos altos cerca). Regresa una foto nueva y si los dedos hicieron contacto.",
@@ -333,6 +345,7 @@ class ToolHost:
             raise ValueError("unattended no se permite con el robot real")
         self.motion, self.robot, self.backend = motion, motion.robot, backend
         self.unattended = unattended
+        self.sim_info = None    # sim: {scene, seed, depth_shift, tcp_error}, reported by the "info" control op
         self.arms = tuple(motion.arms)
         self.catalog = tool_catalog(self.arms)
         self.operator_dir = os.path.expanduser(operator_dir) if operator_dir else None
@@ -516,6 +529,10 @@ def add_backend_args(ap):
     ap.add_argument("--scene", default="lata_vaso", help="escena de la simulación: recoger_mesa | lata_vaso | lata_caja | cilindro_azul | vacia")
     ap.add_argument("--seed", type=int, default=None, help="semilla de la escena (sim)")
     ap.add_argument("--record", help="sim: graba la sesión en este .mp4")
+    ap.add_argument("--depth-shift", type=int, default=0,
+                    help="sim: la depth se corre PX píxeles a la derecha del color (error del robot real; 8 px ~ 1 cm)")
+    ap.add_argument("--tcp-error", type=lambda t: [float(x) for x in t.split(",")],
+                    help="sim: DX,DY,DZ (m, marco del TCP) entre el punto de la herramienta real y el del modelo")
     ap.add_argument("--seg-host", default=os.environ.get("HH_SEG_HOST"),
                     help="host del servidor SAM2 (segment.py serve); sin esto el pick usa solo la depth del clic")
     ap.add_argument("--seg-port", type=int, default=55610)
@@ -544,6 +561,9 @@ def build_host(a, audit_dir=None):
     if a.backend == "sim":
         from robot_sim import SimRobot
         robot = SimRobot(kin, realtime=a.viewer or a.realtime, viewer=a.viewer, scene=a.scene, seed=a.seed)
+        if a.depth_shift or a.tcp_error:
+            from robot_sim import inject_errors
+            inject_errors(robot, a.depth_shift, a.tcp_error)
         if a.record:
             robot.start_recording(a.record)
         ask = a.confirm
@@ -576,6 +596,8 @@ def build_host(a, audit_dir=None):
                     log=log, arms=arms, segmenter=segmenter, stop=threading.Event())
     host = ToolHost(motion, a.backend, operator_dir=a.operator_dir, audit_dir=audit_dir, log=log,
                     unattended=a.unattended)
+    if a.backend == "sim":
+        host.sim_info = dict(scene=a.scene, seed=a.seed, depth_shift=a.depth_shift, tcp_error=a.tcp_error)
     return host, robot.arm_q()
 
 
@@ -620,7 +642,7 @@ def _control_loop(host, ctx, endpoint, info):
 def serve(host, bind, port):
     ctx = zmq.Context.instance()
     info = {"backend": host.backend, "arms": list(host.arms), "speed": host.motion.max_qd,
-            "operator_switch": host.operator_dir is not None}
+            "operator_switch": host.operator_dir is not None, "sim": host.sim_info}
     threading.Thread(target=_control_loop, args=(host, ctx, f"tcp://{bind}:{port + 1}", info), daemon=True).start()
     sock = ctx.socket(zmq.REP)
     sock.bind(f"tcp://{bind}:{port}")

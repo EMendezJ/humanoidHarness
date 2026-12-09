@@ -82,6 +82,13 @@ Issue #2.
    on the laptop GPU and on the Jetson CPU (SAM2 takes about 4 s per mask there).
    Done when: it finds every object in the four sim scenes with objects (`lata_vaso`, `cilindro_azul`,
    `recoger_mesa`, `lata_caja`), with the 3D position less than 2 cm from the true position.
+   Status: built with the method in `docs/homebody-notes.md`. Depth points 2.5 cm or more above the table are
+   grouped on a 1 cm grid, and each group's central pixel is the SAM2 start point. Without SAM2 the group is the
+   mask. `selftest_find.py --seeds 3` passes 55/55 both ways. Depth only: error 0.3 to 0.9 cm, about 0.25 s per
+   call. With SAM2 on the laptop GPU (RTX 5060, `.venv-seg` in `vanttec-dev`): every object gets a SAM2 mask,
+   error 0.1 to 0.6 cm, about 0.37 s per call (0.03 s per mask). Still open: the time on the Jetson CPU. At
+   about 4 s per mask, a table with 4 objects takes about 16 s. Known limits: objects closer than about 1.5 cm
+   become one object, and objects under 2.5 cm (a flat sock, the plate) are not found.
 3. Each session writes `TASK.md`, `memory/`, `skills/` and `code/<task>/controller.py`. The agent explores the
    task step by step and writes down what worked and what failed. Then it compiles the working steps into
    `controller.py:main(ctx)`, which runs without the agent and calls only service tools.
@@ -92,6 +99,14 @@ Issue #2.
 
 Done when: a compiled `controller.py` repeats the can pick in sim without the agent, also with 8 px of depth
 error, and finds the can with `find_objects` (no fixed pixels in the code).
+
+Status of steps 3 to 5: built. The agent follows `docs/agents/compile-skill.md` and writes `code/<task>/TASK.md`,
+`code/<task>/controller.py` and `memory/<task>.md`. `run_skill.py` runs a controller, appends each run to
+`code/<task>/runs.jsonl`, and calls a skill verified after 2 successful unattended runs of the same
+`controller.py`. `--verify` starts a sim service per scene and seed, with 8 px of depth error by default
+(`robot_service.py --depth-shift`). The library is `code/`, kept in git. Claude Code (Sonnet, 12 turns, $0.30)
+compiled `code/pick_can` through MCP, and it passed 4 of 4 runs in `lata_vaso` and `lata_caja`. Still open: an
+agent calling a verified skill as a tool, and a task of more than one step.
 
 ### 3.4 FreeHand in a container (about half a day)
 
