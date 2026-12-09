@@ -1,0 +1,86 @@
+"""Client for robot_service.py. Same call() as robot_service.ToolHost, so an agent uses either.
+
+    from service_client import ServiceClient
+    robot = ServiceClient("127.0.0.1", 55620, client="agent")
+    text, images = robot.call("look")
+"""
+import base64
+import json
+
+import cv2
+import numpy as np
+import zmq
+
+from robot_service import ToolError, DEFAULT_PORT
+
+
+class ServiceClient:
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, client="agent", control_timeout_ms=3000):
+        self.host, self.port, self.client = host, port, client
+        self.ctx = zmq.Context.instance()
+        self.control_timeout_ms = control_timeout_ms
+        self.sock = None
+        self._connect()
+        info = self.info()
+        self.arms, self.backend = tuple(info["arms"]), info["backend"]
+
+    def _connect(self):
+        if self.sock is not None:
+            self.sock.close(linger=0)
+        self.sock = self.ctx.socket(zmq.REQ)
+        self.sock.setsockopt(zmq.LINGER, 0)
+        self.sock.connect(f"tcp://{self.host}:{self.port}")
+
+    def _control(self, req):
+        s = self.ctx.socket(zmq.REQ)
+        s.setsockopt(zmq.LINGER, 0)
+        s.setsockopt(zmq.RCVTIMEO, self.control_timeout_ms)
+        s.connect(f"tcp://{self.host}:{self.port + 1}")
+        try:
+            s.send_json({**req, "client": self.client})
+            return s.recv_json()
+        except zmq.Again:
+            raise ToolError("unavailable", f"el servicio del robot no responde en {self.host}:{self.port + 1}")
+        finally:
+            s.close()
+
+    def info(self):
+        return self._control({"op": "info"})
+
+    def stop(self):
+        return self._control({"op": "stop"})
+
+    def call(self, name, args=None, timeout_s=None):
+        """Returns (text, images as RGB arrays). Raises ToolError. Ctrl+C during the call sends a stop
+        and waits up to 10 s for the service to report where the motion ended."""
+        self.sock.send_json({"tool": name, "args": args or {}, "client": self.client})
+        try:
+            reply = self._recv(timeout_s)
+        except KeyboardInterrupt:
+            self.stop()
+            try:
+                reply = self._recv(10.0)
+            except ToolError:
+                raise ToolError("stopped", "el operador detuvo el movimiento; el servicio no confirmó dónde "
+                                           "quedaron los brazos")
+        if not reply.get("ok"):
+            e = reply.get("error") or {}
+            raise ToolError(e.get("code", "internal"), e.get("message", "error sin mensaje"), e.get("retry", False))
+        return reply.get("text", ""), [self._decode(b) for b in reply.get("images", [])]
+
+    def _recv(self, timeout_s):
+        waited = 0.0
+        while not self.sock.poll(200):   # short polls, so Ctrl+C reaches the caller at once
+            waited += 0.2
+            if timeout_s is not None and waited >= timeout_s:
+                self._connect()          # a REQ socket that missed its reply cannot send again
+                raise ToolError("unavailable", f"el servicio del robot no respondió en {timeout_s:.0f} s")
+        return json.loads(self.sock.recv())
+
+    @staticmethod
+    def _decode(b64):
+        buf = np.frombuffer(base64.standard_b64decode(b64), np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)[:, :, ::-1].copy()
+
+    def close(self):
+        self.sock.close(linger=0)

@@ -34,6 +34,8 @@ Dentro de `pick`, siguiendo a HomeBody (Stanford TML):
 | archivo | qué hace |
 |---|---|
 | `agent.py` | ciclo con Fable 5.2: streaming, herramientas `strict`, historial que solo crece, caching, fallback por rechazo, registro en `runs/` |
+| `robot_service.py` | servicio del robot: el único proceso que manda al robot; revisa argumentos, interruptor del operador, stop y registro de auditoría |
+| `service_client.py` | cliente del servicio, con la misma `call()` que usa `agent.py` |
 | `skills.py` | percepción (píxel→3D, máscara SAM2, superficie de apoyo), planes de agarre (arriba/lado) y soltar, ejecución |
 | `segment.py` | servidor SAM2 2.1 tiny por ZMQ (GPU en la laptop, CPU en la Jetson) y su cliente |
 | `kinematics.py` | IK por brazo (codo hacia afuera), pose de la cámara (`d435_joint` del URDF), TCP de la mano, gravedad |
@@ -119,6 +121,28 @@ MUJOCO_GL=egl python selftest_dds.py --scene lata_caja                         #
 El fake también es cinemático: los brazos siguen el `q` de `rt/lowcmd` exacto y no usa `kp` ni `kd`. Prueba el
 código del deploy: DDS, el límite de velocidad del publicador, las manos, el cliente de cámara y las pausas
 que esperan tu Enter. No prueba las ganancias ni la física del agarre.
+
+### Servicio del robot (`robot_service.py`)
+
+`robot_service.py` es el único proceso que manda comandos al robot. Un agente le pide herramientas por ZMQ y
+nunca toca el robot. El servicio revisa los argumentos de cada llamada y guarda cada llamada en
+`runs/<fecha>_service_<backend>/audit.jsonl`. Los límites viven en el servicio, así que ningún agente los cambia:
+los brazos que se mueven, la velocidad con un tope por backend y la caja de trabajo de `skills.py`.
+
+El operador arma el robot con un archivo. Un movimiento solo corre si existe `<operator-dir>/armed`. Si borras el
+archivo a medio movimiento, los brazos se quedan quietos. Ctrl+C en la terminal del servicio también los detiene.
+Con `--backend real`, `--operator-dir` es obligatorio. Los errores tienen la misma forma para todos los clientes:
+`code` (`skill`, `rejected`, `stopped`, `disarmed`, `bad_request`, `internal`), `message` y `retry`.
+
+```bash
+MUJOCO_GL=egl python robot_service.py --backend sim --scene lata_caja --operator-dir /tmp/hh_op   # terminal 1
+touch /tmp/hh_op/armed                                                                           # armar
+python agent.py --service 127.0.0.1:55620                                                        # terminal 2
+MUJOCO_GL=egl python selftest_service.py --seeds 2           # sin API: oráculo, interruptor, stop, argumentos
+MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
+```
+
+Sin `--service`, `agent.py` corre las mismas revisiones en su propio proceso, igual que antes.
 
 ### Cuánto error aguanta el pick (`selftest_errors.py`)
 

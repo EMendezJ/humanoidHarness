@@ -41,6 +41,14 @@ class SkillError(Exception):
     pass
 
 
+class OperatorRejected(SkillError):
+    """The operator answered no to the confirmation of a motion."""
+
+
+class Stopped(SkillError):
+    """A stop request froze the arms in the middle of a motion."""
+
+
 class HeightMap:
     """Highest point per 1 cm cell of the table area (pelvis frame), dilated by one cell.
     Cells without depth data count as free."""
@@ -103,8 +111,10 @@ def annotate(rgb, marks=()):
 
 class Skills:
     def __init__(self, robot, kin, table_z=None, max_qd=0.5, confirm=None, log=print, arms=("left", "right"),
-                 segmenter=None):
+                 segmenter=None, stop=None):
+        """stop: threading.Event. When it is set, the motion in progress freezes and raises Stopped."""
         self.robot, self.kin = robot, kin
+        self.stop = stop
         self.segmenter = segmenter      # segment.SegClient (SAM2) or None: then the clicked pixel's window is used
         self.arms = tuple(arms)          # arms allowed to move; the others are never commanded
         self.table_z = table_z          # fallback support height when there is no depth
@@ -334,6 +344,7 @@ class Skills:
                 q_from = q14[sl].copy()
                 n = max(1, int(np.ceil(np.max(np.abs(q_next - q_from)) / COLLISION_STEP)))
                 for s in np.linspace(1.0 / n, 1.0, n):
+                    self._check_stop(q14)
                     q14[sl] = q_from + s * (q_next - q_from)
                     hits = self.collision.check(q14, tolerate)
                     if hits:
@@ -471,7 +482,13 @@ class Skills:
                     self.robot.sleep(dt)
         self.robot.sleep(0.3)
 
+    def _check_stop(self, q14):
+        if self.stop is not None and self.stop.is_set():
+            self.robot.command_arm(q14, self.kin.gravity_tau(q14))     # hold the last target
+            raise Stopped("detenido por el operador: los brazos quedaron quietos donde estaban")
+
     def _hand(self, side, q6, wait=0.8):
+        self._check_stop(self._arm_q14())
         self.robot.set_hand(side, q6)
         self.robot.sleep(wait)
 
@@ -560,7 +577,7 @@ class Skills:
             marked[mask] = (0.6 * marked[mask] + [0, 90, 0]).astype(np.uint8)
         ok, note = self.confirm(summary, marked)
         if not ok:
-            raise SkillError(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
         self.log(summary)
         self._hand(side, HAND_PRESHAPE, 0.5)
         self._play(side, segs[:1])                      # to the pre-grasp, above the object
@@ -664,7 +681,7 @@ class Skills:
                    f"x={target[0]:.3f} y={target[1]:+.3f} z={target[2]:+.3f} m (superficie {p[2]:+.3f}) [{src}]")
         ok, note = self.confirm(summary, annotate(rgb, [(u, v, "soltar")]))
         if not ok:
-            raise SkillError(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
         self.log(summary)
         self._play(side, segs[:2])
         self._hand(side, HAND_OPEN, 0.8)
@@ -677,7 +694,7 @@ class Skills:
         ok, note = self.confirm(f"HOME: {which} a la pose de espera (mano arriba, fuera de la vista)",
                                 annotate(self.look()))
         if not ok:
-            raise SkillError(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
         for side in self.arms:
             self._check(side, self.robot.arm_q(), [[self.ready_q[side]]], None)
             self._play(side, [[self.ready_q[side]]])

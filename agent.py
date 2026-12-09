@@ -4,14 +4,18 @@ Fable sees the head camera and calls tools with pixel coordinates; skills.py tur
 solved, speed-limited arm motions. Each physical action waits for the operator's Enter on the real
 robot (--auto skips that).
 
+The tools run either in this process (robot_service.ToolHost, the same checks as the service) or in
+robot_service.py, reached with --service. With --service this process has no path to the robot.
+
     # simulation (MuJoCo), no robot needed
     MUJOCO_GL=egl python agent.py --backend sim
     # real robot: G1 hanging in debug mode, cam_server.py running on the Jetson
     python agent.py --backend real --iface enx0c37969f434c --cam-host 192.168.123.164
+    # through the robot service (started on its own, see robot_service.py)
+    python agent.py --service 127.0.0.1:55620
 """
 import argparse
 import base64
-import datetime
 import json
 import os
 import sys
@@ -21,8 +25,8 @@ import traceback
 import anthropic
 import cv2
 
-from kinematics import G1Kinematics
-from skills import Skills, SkillError, annotate
+from robot_service import ToolError, add_backend_args, build_host, run_dir
+from skills import annotate
 
 MODEL = "claude-fable-5-2"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -103,11 +107,12 @@ def make_tools(arms):
 
 
 class Session:
-    def __init__(self, skills, effort, fast, run_dir, max_tokens=32000):
-        self.skills, self.effort, self.fast = skills, effort, fast
+    def __init__(self, robot, effort, fast, run_dir, max_tokens=32000):
+        """robot: robot_service.ToolHost (in this process) or service_client.ServiceClient."""
+        self.robot, self.effort, self.fast = robot, effort, fast
         # Fixed for the whole session (prompt cache + preserved thinking need an unchanged prefix).
-        self.system = SYSTEM + ARMS_NOTE[tuple(skills.arms)]
-        self.tools = make_tools(skills.arms)
+        self.system = SYSTEM + ARMS_NOTE[tuple(robot.arms)]
+        self.tools = make_tools(robot.arms)
         self.run_dir = run_dir
         self.max_tokens = max_tokens
         self.client = anthropic.Anthropic()
@@ -130,21 +135,9 @@ class Session:
             f.write(json.dumps(dict(t=time.time(), **kw), ensure_ascii=False, default=str) + "\n")
 
     def _run_tool(self, name, args):
-        sk = self.skills
-        if name == "look":
-            text, images = sk.status(), [sk.look()]
-        elif name == "inspect_point":
-            text, images = sk.inspect_point(args["x"], args["y"])
-        elif name == "pick":
-            text, images = sk.pick(args["x"], args["y"], args["hand"], args["object"], args.get("grasp", "arriba"))
-            text += " " + sk.status()
-        elif name == "place":
-            text, images = sk.place(args["x"], args["y"], args["hand"])
-            text += " " + sk.status()
-        elif name == "home":
-            text, images = sk.home()
-        else:
-            raise SkillError(f"herramienta desconocida {name}")
+        if name not in {t["name"] for t in self.tools}:
+            raise ToolError("bad_request", f"herramienta desconocida {name}")
+        text, images = self.robot.call(name, args)
         content = [{"type": "text", "text": text}]
         for img in images:
             content.append(self._image_block(img, grid=img.shape[:2] == (480, 640)))
@@ -162,10 +155,11 @@ class Session:
 
     # ---------------------------------------------------------------- the loop
     def user_turn(self, text):
+        status, images = self.robot.call("look")
         self.messages.append({"role": "user", "content": [
             {"type": "text", "text": text},
-            {"type": "text", "text": f"Estado actual: {self.skills.status()} Imagen actual de la cámara:"},
-            self._image_block(self.skills.look()),
+            {"type": "text", "text": f"Estado actual: {status} Imagen actual de la cámara:"},
+            self._image_block(images[0]),
         ]})
         self._log(role="user", text=text)
         self._feed("user", text)
@@ -198,7 +192,7 @@ class Session:
             for tu in tool_uses:
                 if stopped:
                     results.append({"type": "tool_result", "tool_use_id": tu.id, "is_error": True,
-                                    "content": "No se ejecutó: el operador detuvo el robot."})
+                                    "content": "No se ejecutó: el robot está detenido."})
                     continue
                 print(f"\033[36m→ {tu.name}({json.dumps(tu.input, ensure_ascii=False)})\033[0m")
                 self._feed("tool", f"{tu.name}(" + ", ".join(f"{k}={v}" for k, v in tu.input.items()) + ")", hold=False)
@@ -206,19 +200,20 @@ class Session:
                     content = self._run_tool(tu.name, tu.input)
                     results.append({"type": "tool_result", "tool_use_id": tu.id, "content": content})
                     print(f"\033[36m  {content[0]['text']}\033[0m")
-                except KeyboardInterrupt:
-                    # Ctrl+C mid-motion: freeze the arms where they are and hand control back to the operator.
-                    robot, kin = self.skills.robot, self.skills.kin
-                    q = robot.arm_q()
-                    robot.command_arm(q, kin.gravity_tau(q))
-                    print("\n\033[31m[detenido: brazos quietos en su posición actual]\033[0m")
+                except KeyboardInterrupt:      # Ctrl+C outside a motion (a motion reports "stopped")
                     stopped = True
+                    print("\n\033[31m[detenido por el operador]\033[0m")
                     results.append({"type": "tool_result", "tool_use_id": tu.id, "is_error": True,
-                                    "content": "El operador detuvo el movimiento con Ctrl+C; los brazos quedaron "
-                                               "quietos donde estaban. Espera nuevas instrucciones."})
-                except SkillError as e:
-                    results.append({"type": "tool_result", "tool_use_id": tu.id, "content": str(e), "is_error": True})
-                    print(f"\033[33m  error: {e}\033[0m")
+                                    "content": "El operador detuvo la herramienta con Ctrl+C. Espera nuevas instrucciones."})
+                except ToolError as e:
+                    # stopped (Ctrl+C, stop, disarm), disarmed and rejected hand control back to the operator.
+                    if e.code in ("stopped", "disarmed", "unavailable"):
+                        stopped = True
+                        print(f"\n\033[31m[{e.code}: {e.message}]\033[0m")
+                    else:
+                        print(f"\033[33m  error ({e.code}): {e.message}\033[0m")
+                    results.append({"type": "tool_result", "tool_use_id": tu.id, "content": e.message,
+                                    "is_error": True})
                 except Exception as e:
                     traceback.print_exc()
                     results.append({"type": "tool_result", "tool_use_id": tu.id,
@@ -235,9 +230,11 @@ class Session:
 
     def _feed(self, kind, text, hold=True):
         """Sim recordings: show it in the reasoning panel."""
-        robot = self.skills.robot
-        if hasattr(robot, "feed_add"):
-            robot.feed_add(kind, text, hold)
+        if self.robot.backend == "sim" and text:
+            try:
+                self.robot.call("feed", {"kind": kind, "text": text, "hold": hold})
+            except ToolError:
+                pass
 
     def _stream(self, params):
         in_thinking = False
@@ -268,95 +265,30 @@ class Session:
         return msg
 
 
-def make_confirm(view):
-    def confirm(text, img):
-        print(f"\n\033[1;35m{text}\033[0m")
-        if view:
-            cv2.imshow("fable_pick", img[:, :, ::-1])
-            cv2.waitKey(1)
-        ans = input("¿Ejecutar? [Enter] = sí, n <motivo> = no: ").strip()
-        if ans.lower().startswith("n"):
-            return False, ans[1:].strip()
-        return True, ""
-    return confirm
-
-
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", choices=["sim", "real"], default="sim")
-    ap.add_argument("--iface", default=os.environ.get("HH_IFACE", "enx0c37969f434c"), help="interfaz cableada al robot (real)")
-    ap.add_argument("--cam-host", default=os.environ.get("HH_CAM_HOST", "192.168.123.164"), help="IP de la Jetson con cam_server.py")
-    ap.add_argument("--cam-port", type=int, default=55600)
-    ap.add_argument("--no-hands", action="store_true", help="no mandar comandos a las BrainCo")
-    ap.add_argument("--arms", choices=["left", "right", "both"], default="both",
-                    help="brazos que se pueden mover; el otro queda bloqueado en su pose inicial")
-    ap.add_argument("--table-z", type=float, help="altura de la mesa vs pelvis (m), si no hay depth")
-    ap.add_argument("--speed", type=float, default=None, help="rad/s articular (sim 1.0, real 0.4)")
+    add_backend_args(ap)
+    ap.add_argument("--service", help="host:puerto de robot_service.py; sin esto el robot corre en este proceso")
     ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--fast", action="store_true", help="fast mode: ~2.5x tokens/s, precio x2")
-    ap.add_argument("--auto", action="store_true", help="no pedir confirmación antes de mover")
-    ap.add_argument("--confirm", action="store_true", help="pedir confirmación también en sim")
-    ap.add_argument("--view", action="store_true", help="ventana con la imagen de cada movimiento")
-    ap.add_argument("--viewer", action="store_true", help="visor MuJoCo (sim)")
-    ap.add_argument("--scene", default="lata_vaso", help="escena de la simulación: recoger_mesa | lata_vaso | lata_caja | cilindro_azul | vacia")
-    ap.add_argument("--record", help="sim: graba la sesión en este .mp4")
-    ap.add_argument("--seg-host", default=os.environ.get("HH_SEG_HOST"),
-                    help="host del servidor SAM2 (segment.py serve); sin esto el pick usa solo la depth del clic")
-    ap.add_argument("--seg-port", type=int, default=55610)
     ap.add_argument("--task", help="primera instrucción (si no, se pregunta)")
     a = ap.parse_args()
 
-    kin = G1Kinematics()
-    arms = ("left", "right") if a.arms == "both" else (a.arms,)
-    if a.backend == "sim":
-        from robot_sim import SimRobot
-        robot = SimRobot(kin, realtime=a.viewer, viewer=a.viewer, scene=a.scene)
-        if a.record:
-            robot.start_recording(a.record)
-        speed = a.speed or 1.0
-        ask = a.confirm
+    if a.service:
+        from service_client import ServiceClient
+        host, _, port = a.service.rpartition(":")
+        robot = ServiceClient(host or "127.0.0.1", int(port), client="agent.py")
+        backend, local = robot.backend, None
     else:
-        from robot_real import RealRobot
-        robot = RealRobot(a.iface, a.cam_host, a.cam_port, hands=not a.no_hands, arms=arms)
-        speed = a.speed or 0.4
-        ask = not a.auto
-    confirm = make_confirm(a.view) if ask else None
-    def log(s):
-        print(f"\033[35m{s}\033[0m")
-        robot.caption = s           # shown in sim recordings
-    segmenter = None
-    if a.seg_host:
-        from segment import SegClient
-        segmenter = SegClient(a.seg_host, a.seg_port)
-        if segmenter.ping():
-            print(f"SAM2: tcp://{a.seg_host}:{a.seg_port}")
-        else:
-            print(f"\033[33mSAM2 no responde en tcp://{a.seg_host}:{a.seg_port} (¿corriste start_seg.sh?); "
-                  f"el pick usará solo la depth del clic\033[0m")
-            segmenter = None
-    skills = Skills(robot, kin, table_z=a.table_z, max_qd=speed, confirm=confirm, log=log, arms=arms,
-                    segmenter=segmenter)
-    q_start = robot.arm_q()          # real robot: lowered back here on exit
-    if a.backend == "real":
-        # Raise the working arm(s) first, with the table away (the camera can't see its near edge).
-        print("Subiendo el brazo a la pose de espera (mesa lejos)...")
-        for side, sl in (("left", slice(0, 7)), ("right", slice(7, 14))):
-            if side in arms:
-                try:
-                    skills._play(side, skills.route(side, skills.ready_q[side]))
-                except SkillError as e:
-                    print(f"No subo el brazo {side}: {e}")
-                    return
-        input("Brazo arriba. Acomoda la mesa y el objeto y presiona Enter para empezar: ")
-    if a.backend == "sim":
-        skills.home()          # start with the hands up and out of the camera's view
+        backend = a.backend
+        local, q_start = build_host(a, audit_dir=None)
+        robot = local
+        local.startup()
 
-    run_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs",
-                           datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{a.backend}")
-    os.makedirs(run_dir, exist_ok=True)
-    session = Session(skills, a.effort, a.fast, run_dir)
-    print(f"Fable 5.2 ({a.effort}{', fast' if a.fast else ''}) controlando el G1 [{a.backend}]. "
-          f"Registro en {run_dir}. Ctrl+C para salir.")
+    rdir = run_dir("agent", backend)
+    session = Session(robot, a.effort, a.fast, rdir)
+    print(f"Fable 5.2 ({a.effort}{', fast' if a.fast else ''}) controlando el G1 [{backend}"
+          f"{' por ' + a.service if a.service else ''}]. Registro en {rdir}. Ctrl+C para salir.")
     try:
         task = a.task
         while True:
@@ -370,25 +302,16 @@ def main():
                 print(f"\n[error de la API {e.status_code}: {e.message}]")
             except anthropic.APIConnectionError as e:
                 print(f"\n[sin conexión con la API: {e}]")
+            except ToolError as e:
+                print(f"\n[robot: {e.code}: {e.message}]")
             task = None
     except (KeyboardInterrupt, EOFError):
         print(f"\nsesión terminada, costo aproximado ${session.cost:.2f}")
     finally:
-        if a.backend == "real":
-            # Once this process exits nothing commands the arms: lower them in a controlled way, via the
-            # ready pose, after the table is moved away (the camera can't see its edge near the robot).
-            try:
-                if input("\nAleja la mesa y presiona Enter para bajar el brazo a como estaba al inicio "
-                         "(q = dejarlo donde está): ").strip().lower() != "q":
-                    for side, sl in (("left", slice(0, 7)), ("right", slice(7, 14))):
-                        if side in arms:
-                            skills._play(side, skills.route(side, skills.ready_q[side]))
-                            skills._play(side, skills.route(side, q_start[sl]))
-            except (KeyboardInterrupt, EOFError):
-                pass
-            except SkillError as e:
-                print(f"No bajo el brazo automáticamente: {e}")
-        robot.close()
+        if local is not None:
+            local.shutdown(q_start)
+        else:
+            robot.close()
 
 
 if __name__ == "__main__":
