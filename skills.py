@@ -477,6 +477,7 @@ class Skills:
                 q_from = q14[sl].copy()
                 n = max(1, int(np.ceil(np.max(np.abs(q_next - q_from)) / (self.max_qd * dt))))
                 for s in np.linspace(1.0 / n, 1.0, n):
+                    self._check_stop(q14)       # holds the last target sent and raises Stopped
                     q14[sl] = q_from + s * (q_next - q_from)
                     self.robot.command_arm(q14, self.kin.gravity_tau(q14))
                     self.robot.sleep(dt)
