@@ -122,6 +122,7 @@ class Skills:
         self.confirm = confirm or (lambda text, img: (True, ""))
         self.log = log
         self.held = {"left": None, "right": None}
+        self.last_grasp = {"left": "arriba", "right": "arriba"}   # orientation family of the last move_tcp
         self.collision = SelfCollision()
         # Hull contacts of the pose the robot starts in (e.g. a hanging wrist against the hip hull) are
         # real-world-safe: tolerated as long as a motion doesn't push them deeper.
@@ -702,6 +703,117 @@ class Skills:
             if not self.held[side]:
                 self._hand(side, HAND_OPEN, 0.3)
         return "Brazos en la pose de espera.", [self.look()]
+
+    # ================================================================ low-level tools
+    # Same checks as pick and place: every target goes through IK, the workspace box, the
+    # self-collision model and the scene clearance from the current depth image, and waits for
+    # the operator's confirmation when confirm is on.
+    def _support_near(self, depth, K, xy, r_in, r_out):
+        """Median height of the depth points in a ring around xy (pelvis frame): the surface there."""
+        pts = self._without_arms(self._cloud(depth, K))
+        d = np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])
+        ring = pts[(d > r_in) & (d < r_out)]
+        if len(ring) < 20:
+            raise SkillError(f"la cámara no ve la superficie alrededor de x={xy[0]:.2f} y={xy[1]:+.2f}")
+        return float(np.median(ring[:, 2]))
+
+    def joint_state(self):
+        q, cmd = self.robot.arm_q(), self.robot.arm_cmd()
+        out = {}
+        for side, sl in (("left", slice(0, 7)), ("right", slice(7, 14))):
+            T = self.kin.fk(side, q[sl])
+            out[side] = dict(movable=side in self.arms,
+                             q_rad=np.round(q[sl], 4).tolist(), q_cmd_rad=np.round(cmd[sl], 4).tolist(),
+                             tcp_m=np.round(T.translation, 4).tolist(),
+                             tcp_rpy_deg=np.round(np.degrees(pin.rpy.matrixToRpy(T.rotation)), 1).tolist(),
+                             hand=np.round(self.robot.hand_state(side), 3).tolist(),
+                             held=self.held[side]["name"] if self.held[side] else None)
+        return out
+
+    def depth_view(self):
+        """Depth image coloured near = red, far = blue, and its range."""
+        _, depth, _ = self._frame()
+        valid = depth > 0.1
+        if not valid.any():
+            raise SkillError("la imagen de profundidad está vacía")
+        lo, hi = np.percentile(depth[valid], [1, 99])
+        norm = np.clip((depth - lo) / max(hi - lo, 1e-3), 0, 1)
+        img = cv2.applyColorMap(((1 - norm) * 255).astype(np.uint8), cv2.COLORMAP_JET)[:, :, ::-1].copy()
+        img[~valid] = 0
+        text = (f"Profundidad desde la cámara: rojo = {lo:.2f} m, azul = {hi:.2f} m, negro = sin dato "
+                f"({100 * (1 - valid.mean()):.0f}% de los píxeles). Para un punto 3D exacto usa inspect_point.")
+        return text, [img]
+
+    def move_tcp(self, side, p, grasp="arriba", pitch=0.0, yaw=0.0, mode="free", clear_radius=0.0):
+        """Tool point to p (pelvis frame, m) with the hand orientation of `grasp` tilted `pitch` and
+        turned `yaw` degrees (as pick uses them). mode: free (joint move) or line (straight).
+        clear_radius > 0 lets the hand go into a column of that radius around p (beside an object),
+        as pick does; the table under it still counts."""
+        p = np.asarray(p, float)
+        if not self._in_workspace(p):
+            raise SkillError(f"el punto {np.round(p, 3).tolist()} está fuera de la caja de seguridad {WORKSPACE}")
+        rgb, depth, K = self._frame()
+        if clear_radius > 0 and depth is not None:
+            support = self._support_near(depth, K, p, clear_radius + 0.02, clear_radius + 0.08)
+            scene = self._scene(depth, K, target=p, support=support, r=clear_radius)
+        else:
+            scene = self._scene(depth, K)
+        held = self.held[side]
+        if held and held.get("grasp") and held["grasp"] != grasp:
+            raise SkillError(f"la mano {side} sostiene '{held['name']}' con agarre {held['grasp']}; "
+                             f"usa ese agarre para no girar el objeto")
+        segs, _ = self._plan(side, [(mode, p)], scene=scene, carry=[bool(held)],
+                             below=held["below"] if held else 0.0, orientations=[(pitch, yaw)], grasp=grasp)
+        summary = (f"MOVE_TCP mano {side} ({mode}): x={p[0]:.3f} y={p[1]:+.3f} z={p[2]:+.3f} m, "
+                   f"agarre {grasp} pitch {pitch:.0f}° yaw {yaw:.0f}°")
+        marks = []
+        pc = self.kin.pelvis_to_cam(p)
+        if pc[2] > 0.05:
+            u, v = project(pc, K)
+            marks = [(u, v, "tcp")]
+        ok, note = self.confirm(summary, annotate(rgb, marks))
+        if not ok:
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+        self.log(summary)
+        self._play(side, segs)
+        self.last_grasp[side] = grasp
+        sl = slice(0, 7) if side == "left" else slice(7, 14)
+        reached = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+        return (f"Mano {side} en x={reached[0]:.3f} y={reached[1]:+.3f} z={reached[2]:+.3f} m "
+                f"(a {np.linalg.norm(reached - p)*100:.1f} cm del objetivo)."), [self.look()]
+
+    def set_hand_to(self, side, q6, name=None):
+        """Fingers to q6 (0 = open, 1 = closed; thumb rotation, thumb, index, middle, ring, little).
+        Closing with `name` and finger contact marks the hand as holding `name`. Opening a hand that
+        holds something drops it."""
+        q6 = np.clip(np.asarray(q6, float), 0.0, 1.0)
+        before = self.robot.hand_state(side)
+        closing = q6[2:].mean() > before[2:].mean() + 0.2
+        opening = q6[2:].mean() < before[2:].mean() - 0.2
+        ok, note = self.confirm(f"SET_HAND mano {side}: {np.round(q6, 2).tolist()}", annotate(self.look()))
+        if not ok:
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+        self._hand(side, q6, 1.0 if closing else 0.6)
+        state = self.robot.hand_state(side)
+        msg = f"Mano {side}: comando {np.round(q6, 2).tolist()}, medida {np.round(state, 2).tolist()}."
+        if opening and self.held[side]:
+            msg += f" Soltó '{self.held[side]['name']}'."
+            self.held[side] = None
+        elif closing:
+            contact = state[2:].mean() < 0.9 * q6[2:].mean()
+            msg += " Hay contacto en los dedos." if contact else " Los dedos cerraron sin tocar nada."
+            if contact and name:
+                sl = slice(0, 7) if side == "left" else slice(7, 14)
+                tcp = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+                _, depth, K = self._frame()
+                try:
+                    support = self._support_near(depth, K, tcp, 0.08, 0.14)
+                    below = max(0.03, tcp[2] - support)
+                except SkillError:
+                    below = 0.08
+                self.held[side] = dict(name=name, below=below, grasp=self.last_grasp[side])
+                msg += f" Marqué la mano {side} como sosteniendo '{name}' (cuelga ~{below*100:.0f} cm bajo el punto de la herramienta)."
+        return msg, [self.look()]
 
     def status(self):
         def s(side):

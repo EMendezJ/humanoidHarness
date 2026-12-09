@@ -39,13 +39,15 @@ import numpy as np
 import zmq
 
 from kinematics import G1Kinematics
-from skills import Skills, SkillError, OperatorRejected, Stopped, GRASPS
+from skills import Skills, SkillError, OperatorRejected, Stopped, GRASPS, WORKSPACE
+from hand_model import OPEN as HAND_OPEN, CLOSED as HAND_CLOSED
 
 DEFAULT_PORT = 55620
 SPEED_CAP = {"sim": 2.0, "fake": 1.0, "real": 1.0}   # rad/s; real = robot_real.MAX_TARGET_SPEED
 SPEED_DEFAULT = {"sim": 1.0, "fake": 0.4, "real": 0.4}
-MOTION_TOOLS = {"pick", "place", "home"}
+MOTION_TOOLS = {"pick", "place", "home", "move_tcp", "set_hand"}
 IMG_W, IMG_H = 640, 480
+HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED}
 
 
 class ToolError(Exception):
@@ -71,6 +73,24 @@ def _choice(args, key, options, default=None):
     if v not in options:
         raise ToolError("bad_request", f"'{key}' debe ser uno de {list(options)}")
     return v
+
+
+def _float(args, key, lo, hi, default=None):
+    v = args.get(key, default)
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not lo <= v <= hi:
+        raise ToolError("bad_request", f"'{key}' debe ser un número entre {lo} y {hi}")
+    return float(v)
+
+
+def _hand_q6(args):
+    v = args.get("position")
+    if isinstance(v, str) and v in HAND_PRESETS:
+        return HAND_PRESETS[v]
+    if (isinstance(v, list) and len(v) == 6
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in v)):
+        return np.array(v, float)
+    raise ToolError("bad_request", f"'position' debe ser uno de {list(HAND_PRESETS)} o una lista de 6 números "
+                                   "entre 0 (abierto) y 1 (cerrado)")
 
 
 def _text(args, key, default, max_len=40):
@@ -135,6 +155,10 @@ class ToolHost:
             return sk.status(), [sk.look()]
         if name == "inspect_point":
             return self._run(sk.inspect_point, _int(args, "x", 0, IMG_W - 1), _int(args, "y", 0, IMG_H - 1))
+        if name == "joint_state":
+            return json.dumps(sk.joint_state()), []
+        if name == "depth":
+            return self._run(sk.depth_view)
         if name == "camera_info":
             _, _, K = self.robot.rgbd()
             return json.dumps({"K": np.asarray(K).tolist(), "width": IMG_W, "height": IMG_H}), []
@@ -156,6 +180,16 @@ class ToolHost:
             elif name == "place":
                 call = (sk.place, _int(args, "x", 0, IMG_W - 1), _int(args, "y", 0, IMG_H - 1),
                         _choice(args, "hand", hand, "auto"))
+            elif name == "move_tcp":
+                p = [_float(args, k, *WORKSPACE[k]) for k in "xyz"]
+                call = (sk.move_tcp, self._side(args, hand), p, _choice(args, "grasp", GRASPS, "arriba"),
+                        _float(args, "pitch", -10, 70, 0.0), _float(args, "yaw", -60, 60, 0.0),
+                        _choice(args, "mode", ("free", "line"), "free"),
+                        _float(args, "clear_radius", 0.0, 0.08, 0.0))
+            elif name == "set_hand":
+                q6 = _hand_q6(args)
+                obj = _text(args, "object", "-") if "object" in args else None
+                call = (sk.set_hand_to, self._side(args, hand), q6, obj)
             else:
                 call = (sk.home,)
             text, images = self._motion(name, *call)
@@ -163,6 +197,15 @@ class ToolHost:
                 text += " " + sk.status()
             return text, images
         raise ToolError("bad_request", f"herramienta desconocida '{name}'")
+
+    def _side(self, args, options):
+        """Low-level tools name one hand; auto is allowed only when one arm can move."""
+        side = _choice(args, "hand", options, "auto")
+        if side == "auto":
+            if len(self.arms) > 1:
+                raise ToolError("bad_request", "hay dos brazos libres: 'hand' debe ser left o right")
+            side = self.arms[0]
+        return side
 
     def _run(self, fn, *a):
         try:

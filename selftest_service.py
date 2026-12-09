@@ -4,14 +4,18 @@ robot_service.py in its own process, plus the service's own checks.
   1. Pick and place: the oracle points at each object and a free spot of the tray (same scenes and
      seeds as selftest_sim.py) and checks that every object ends up in the tray.
   2. Operator switch: with <operator-dir>/armed missing, a motion is refused with code "disarmed".
-  3. Stop: a "stop" on the control port in the middle of a pick returns "stopped", and the arms stay still.
+  3. Stop: a "stop" on the control port in the middle of a pick, and in the middle of an arm motion,
+     returns "stopped", and the arms stay still short of the target.
   4. Bad arguments: a pixel outside the image returns "bad_request" and moves nothing.
+  5. Low-level tools: joint_state, depth, a move_tcp into an object refused by the collision check, a
+     move_tcp outside the box refused as bad_request, and a pick made only of move_tcp and set_hand.
 
     MUJOCO_GL=egl python selftest_service.py [--seeds 2] [--scenes lata_caja] [--backend sim|fake]
 """
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -131,9 +135,82 @@ def checks(port, backend, scene, kin):
         still = float(np.abs(imgs0[0].astype(int) - imgs1[0].astype(int)).mean())
         out.append(("stop a medio pick", ok and still < 2.0, f"{info} (cambio de imagen después: {still:.2f})"))
 
+        # A stop in the middle of an arm motion (not during planning): the arm stays short of the target.
+        c.call("home")
+        target = {"x": 0.30, "y": 0.30, "z": 0.20, "hand": "left"}
+        stopper = threading.Timer(1.3, c.stop)
+        stopper.start()
+        ok, info = expect(lambda: c.call("move_tcp", target), "stopped")
+        stopper.cancel()
+        tcp = np.array(json.loads(c.call("joint_state")[0])["left"]["tcp_m"])
+        short = np.linalg.norm(tcp - [0.30, 0.30, 0.20])
+        out.append(("stop a medio move_tcp", ok and short > 0.03, f"{info} (quedó a {short*100:.1f} cm del objetivo)"))
+
         svc.disarm()
         ok, info = expect(lambda: c.call("home"), "disarmed")
         out.append(("interruptor desarmado", ok, info))
+    finally:
+        svc.close()
+    return out
+
+
+def lowlevel(port, backend, scene, kin):
+    """The low-level tools: reads, refusals, and a pick built from move_tcp and set_hand."""
+    out = []
+    svc = Service(port, backend, scene, 0, 0.5 if backend == "sim" else 0.4)
+    try:
+        c = svc.client
+        js = json.loads(c.call("joint_state")[0])
+        ok = all(len(js[s]["q_rad"]) == 7 and len(js[s]["tcp_m"]) == 3 and len(js[s]["hand"]) == 6
+                 for s in ("left", "right"))
+        out.append(("joint_state", ok, f"tcp izq {js['left']['tcp_m']}, der {js['right']['tcp_m']}"))
+        text, imgs = c.call("depth")
+        out.append(("depth", len(imgs) == 1 and imgs[0].shape[:2] == (480, 640), text[:60]))
+        ok, info = expect(lambda: c.call("move_tcp", {"x": 0.3, "y": 0.0, "z": 0.9}), "bad_request")
+        out.append(("move_tcp fuera de la caja", ok, info))
+
+        K = np.array(json.loads(c.call("camera_info")[0])["K"])
+        name, p = next(iter(truth(svc).items()))
+        u, v = project(kin.pelvis_to_cam(p), K)
+        text, _ = c.call("inspect_point", {"x": int(round(u)), "y": int(round(v))})
+        support = float(re.search(r"apoyo estimada ([-+0-9.]+)", text).group(1))
+        height = float(re.search(r"objeto ~(\d+) cm", text).group(1)) / 100
+        hand = "right" if p[1] < 0 else "left"
+        gz = max(support + height - 0.035, support + 0.025)
+        ok, info = expect(lambda: c.call("move_tcp", {"x": float(p[0]), "y": float(p[1]), "z": gz, "hand": hand}),
+                          "skill")
+        out.append(("move_tcp contra el objeto", ok and "tocaría" in info, info))
+
+        z0 = truth(svc)[name][2]
+        steps = []
+        try:
+            for pitch, yaw in ((0, 0), (15, 0), (0, 20), (15, 20), (30, 0), (0, 40)):
+                pose = {"x": float(p[0]), "y": float(p[1]), "hand": hand, "pitch": pitch, "yaw": yaw}
+                try:
+                    c.call("set_hand", {"hand": hand, "position": "open"})
+                    c.call("move_tcp", {**pose, "z": gz + 0.12})
+                    c.call("move_tcp", {**pose, "z": gz, "mode": "line", "clear_radius": 0.06})
+                    break
+                except ToolError as e:
+                    steps.append(f"pitch {pitch} yaw {yaw}: {e.message[:70]}")
+                    c.call("home")
+            else:
+                raise ToolError("skill", "; ".join(steps))
+            text, _ = c.call("set_hand", {"hand": hand, "position": "closed", "object": name})
+            print("   ", text)
+            c.call("move_tcp", {**pose, "z": gz + 0.12, "mode": "line"})
+            time.sleep(0.5)
+            lift = truth(svc)[name][2] - z0
+            held = f"sostiene '{name}'" in c.call("status")[0]
+            out.append(("pick con move_tcp y set_hand", lift > 0.08 and held,
+                        f"subió {lift*100:.1f} cm, status lo marca: {held}"))
+            c.call("set_hand", {"hand": hand, "position": "open"})
+            out.append(("set_hand open suelta", "vacía" in c.call("status")[0], ""))
+        except ToolError as e:
+            out.append(("pick con move_tcp y set_hand", False, f"{e.code}: {e.message}"))
+        svc.disarm()
+        ok, info = expect(lambda: c.call("set_hand", {"hand": hand, "position": "closed"}), "disarmed")
+        out.append(("set_hand desarmado", ok, info))
     finally:
         svc.close()
     return out
@@ -146,11 +223,14 @@ def main():
     ap.add_argument("--grasp", default="arriba", choices=["arriba", "lado"])
     ap.add_argument("--backend", default="sim", choices=["sim", "fake"])
     ap.add_argument("--port", type=int, default=55630)
+    ap.add_argument("--only-lowlevel", action="store_true", help="solo las herramientas de bajo nivel")
     a = ap.parse_args()
     kin = G1Kinematics()
     scenes = a.scenes.split(",") if a.scenes else [s for s in SCENES if SCENES[s]]
     seeds = range(a.seeds) if a.backend == "sim" else [None]   # fake_g1 has no seed option
     total = ok = 0
+    if a.only_lowlevel:
+        scenes, seeds = scenes[:1], []
     for scene in scenes:
         for seed in seeds:
             svc = Service(a.port, a.backend, scene, seed, 0.5 if a.backend == "sim" else 0.4)
@@ -162,7 +242,7 @@ def main():
                 total += 1
                 ok += inside
                 print(f"{scene} seed {seed} {name:16s} {'OK ' if inside else 'FAIL'} {info}", flush=True)
-    for name, passed, info in checks(a.port, a.backend, scenes[0], kin):
+    for name, passed, info in ([] if a.only_lowlevel else checks(a.port, a.backend, scenes[0], kin)) + lowlevel(a.port, a.backend, scenes[0], kin):
         total += 1
         ok += passed
         print(f"chequeo {name:24s} {'OK ' if passed else 'FAIL'} {info}", flush=True)

@@ -36,6 +36,7 @@ Dentro de `pick`, siguiendo a HomeBody (Stanford TML):
 | `agent.py` | ciclo con Fable 5.2: streaming, herramientas `strict`, historial que solo crece, caching, fallback por rechazo, registro en `runs/` |
 | `robot_service.py` | servicio del robot: el único proceso que manda al robot; revisa argumentos, interruptor del operador, stop y registro de auditoría |
 | `service_client.py` | cliente del servicio, con la misma `call()` que usa `agent.py` |
+| `robot_mcp.py` | servidor MCP (stdio) que da las herramientas del servicio a Claude Code u otro agente MCP |
 | `skills.py` | percepción (píxel→3D, máscara SAM2, superficie de apoyo), planes de agarre (arriba/lado) y soltar, ejecución |
 | `segment.py` | servidor SAM2 2.1 tiny por ZMQ (GPU en la laptop, CPU en la Jetson) y su cliente |
 | `kinematics.py` | IK por brazo (codo hacia afuera), pose de la cámara (`d435_joint` del URDF), TCP de la mano, gravedad |
@@ -138,11 +139,43 @@ Con `--backend real`, `--operator-dir` es obligatorio. Los errores tienen la mis
 MUJOCO_GL=egl python robot_service.py --backend sim --scene lata_caja --operator-dir /tmp/hh_op   # terminal 1
 touch /tmp/hh_op/armed                                                                           # armar
 python agent.py --service 127.0.0.1:55620                                                        # terminal 2
-MUJOCO_GL=egl python selftest_service.py --seeds 2           # sin API: oráculo, interruptor, stop, argumentos
+MUJOCO_GL=egl python selftest_service.py --seeds 2           # sin API: oráculo, interruptor, stop, argumentos, bajo nivel
 MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
 ```
 
 Sin `--service`, `agent.py` corre las mismas revisiones en su propio proceso, igual que antes.
+
+#### Herramientas del servicio
+
+Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `pick`, `place` y `home`. Las de bajo nivel
+son estas:
+
+- `joint_state` lee los ángulos de los brazos, la pose del punto de la herramienta en el marco de la pelvis, los
+  dedos y qué sostiene cada mano.
+- `depth` regresa la imagen de profundidad en colores y su rango en metros.
+- `move_tcp` lleva el punto de la herramienta de una mano a `x`, `y`, `z` en metros, marco de la pelvis. Usa la
+  orientación de `pick` (`grasp`, `pitch`, `yaw`), en movimiento articular (`free`) o en línea recta (`line`).
+- `set_hand` pone los dedos en `open`, `closed` o 6 valores de 0 a 1. Si la mano cierra con `object` y los dedos
+  tocan algo, la mano queda marcada como sosteniendo ese objeto. Si la mano abre, suelta lo que sostiene.
+
+Cada `move_tcp` pasa por las mismas revisiones que `pick`: la caja de trabajo, los choques del robot consigo mismo
+y la distancia de la mano a la mesa y a los objetos según la imagen de profundidad. Para bajar junto a un objeto,
+pasa `clear_radius`: la mano puede entrar en una columna de ese radio alrededor del objetivo, pero la mesa sigue
+contando. Con dos brazos libres, las herramientas de bajo nivel piden `hand` explícito.
+
+#### Claude Code por MCP (`robot_mcp.py`)
+
+`robot_mcp.py` es un servidor MCP que solo reenvía llamadas al servicio. Las revisiones, el interruptor, el stop y
+la auditoría siguen en el servicio. Si cancelas una herramienta en Claude Code (Esc), el servidor manda un stop
+al servicio. Ofrece las 10 herramientas de arriba, sin `sim_objects` ni `feed`.
+
+Primero arranca el servicio en el contenedor, como arriba. Después registra el servidor en Claude Code, en el host:
+
+```bash
+claude mcp add g1 -- docker exec -i vanttec-dev bash -lc 'source /opt/ros/humble/setup.bash >/dev/null 2>&1; source /opt/humanoid/venv/bin/activate; cd /vanttec/humanoide/humanoidHarness; exec python robot_mcp.py'
+```
+
+Si el servicio corre en otra máquina o puerto, agrega `--service host:puerto` al final del comando.
 
 ### Cuánto error aguanta el pick (`selftest_errors.py`)
 
