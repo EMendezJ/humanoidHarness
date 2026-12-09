@@ -15,17 +15,12 @@ Options: --service host:port (default 127.0.0.1:55620). Protocol: MCP JSON-RPC o
 tools only. stdout carries only protocol messages; logs go to stderr.
 """
 import argparse
-import base64
 import json
 import sys
 import threading
 
-import cv2
-import numpy as np
-
-from robot_service import ToolError, DEFAULT_PORT
+from robot_service import ToolError, DEFAULT_PORT, tool_catalog
 from service_client import ServiceClient
-from skills import annotate, WORKSPACE
 
 PROTOCOL_VERSION = "2025-06-18"
 
@@ -44,83 +39,22 @@ lee el motivo y cambia el punto, la mano o el agarre.
 Si una herramienta responde disarmed o stopped, no vuelvas a intentar: espera instrucciones de la persona. \
 Antes de cada movimiento di en una frase qué vas a hacer."""
 
-XY = {"x": {"type": "integer", "minimum": 0, "maximum": 639, "description": "Columna del píxel, 0-639"},
-      "y": {"type": "integer", "minimum": 0, "maximum": 479, "description": "Fila del píxel, 0-479"}}
-GRASP = {"type": "string", "enum": ["arriba", "lado"],
-         "description": "arriba: palma hacia la mesa, envuelve la parte de arriba del objeto. "
-                        "lado: palma de lado, rodea el cuerpo del objeto por su lado exterior."}
+def make_tools(listing):
+    """MCP tools from the robot service's catalog: the high- and low-level tools."""
+    return [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+            for t in listing if t["level"] in ("high", "low")]
 
 
-def _tool(name, description, props=None, required=()):
-    return {"name": name, "description": description,
-            "inputSchema": {"type": "object", "properties": props or {}, "required": list(required),
-                            "additionalProperties": False}}
-
-
-def make_tools(arms):
-    hand = {"type": "string", "enum": ["auto", *arms],
-            "description": "Mano a usar. auto = la del lado del objeto, o la única disponible."}
-    w = WORKSPACE
-    coord = lambda k, what: {"type": "number", "minimum": w[k][0], "maximum": w[k][1],
-                             "description": f"{what}, en metros, marco de la pelvis ({w[k][0]} a {w[k][1]})"}
-    return [
-        _tool("look", "Toma una foto nueva de la cámara de la cabeza y reporta qué sostiene cada mano."),
-        _tool("status", "Dice qué sostiene cada mano. No toma foto."),
-        _tool("inspect_point", "Muestra un recorte ampliado x3 alrededor de un píxel y dice su posición 3D en el "
-              "marco de la pelvis, la altura del objeto y qué mano lo alcanza. No mueve el robot.", XY, ["x", "y"]),
-        _tool("pick", "Agarra el objeto que está en ese píxel: abre la mano, la lleva al objeto, cierra y lo "
-              "levanta 10 a 20 cm. Regresa una foto nueva y si los dedos hicieron contacto.",
-              {**XY, "hand": hand, "object": {"type": "string", "description": "Nombre corto del objeto"},
-               "grasp": GRASP}, ["x", "y", "object"]),
-        _tool("place", "Lleva el objeto sostenido sobre ese píxel, lo baja hasta la superficie, lo suelta y "
-              "regresa el brazo a la pose de espera. Regresa una foto nueva.",
-              {**XY, "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
-              ["x", "y"]),
-        _tool("home", "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista)."),
-        _tool("joint_state", "Lee el estado de los brazos: ángulos medidos y comandados (rad), posición (m) y "
-              "orientación (grados) del punto de la herramienta en el marco de la pelvis, dedos (0 abierto, "
-              "1 cerrado) y qué sostiene cada mano. No mueve el robot."),
-        _tool("depth", "Imagen de profundidad de la cámara en colores (rojo cerca, azul lejos) y su rango en "
-              "metros. No mueve el robot."),
-        _tool("move_tcp", "Mueve el punto de la herramienta de una mano (entre los dedos, ~3.5 cm bajo la palma) "
-              "a una posición 3D. Revisa choques con el robot, la mesa y los objetos antes de mover. "
-              "Regresa una foto nueva y dónde quedó la mano.",
-              {"x": coord("x", "Adelante"), "y": coord("y", "Izquierda (+) o derecha (-)"),
-               "z": coord("z", "Altura sobre la pelvis"), "hand": hand, "grasp": GRASP,
-               "pitch": {"type": "number", "minimum": -10, "maximum": 70,
-                         "description": "Inclinación de los dedos hacia abajo, en grados (0 por defecto)"},
-               "yaw": {"type": "number", "minimum": -60, "maximum": 60,
-                       "description": "Giro de los dedos hacia el centro del cuerpo, en grados (0 por defecto)"},
-               "mode": {"type": "string", "enum": ["free", "line"],
-                        "description": "free: movimiento articular (por defecto). line: línea recta, para bajar "
-                                       "o subir junto a un objeto."},
-               "clear_radius": {"type": "number", "minimum": 0, "maximum": 0.08,
-                                "description": "Radio en metros alrededor del objetivo donde la mano puede entrar "
-                                               "junto a un objeto (como pick). 0 = no tocar nada (por defecto)."}},
-              ["x", "y", "z"]),
-        _tool("set_hand", "Pone los dedos de una mano en una posición. Abrir una mano que sostiene algo lo suelta. "
-              "Cerrar con 'object' y con contacto en los dedos marca la mano como sosteniendo ese objeto.",
-              {"hand": hand,
-               "position": {"oneOf": [{"type": "string", "enum": ["open", "closed"]},
-                                      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
-                                       "minItems": 6, "maxItems": 6}],
-                            "description": "open, closed, o 6 valores de 0 (abierto) a 1 (cerrado): rotación del "
-                                           "pulgar, pulgar, índice, medio, anular, meñique."},
-               "object": {"type": "string", "description": "Nombre del objeto que la mano agarra al cerrar"}},
-              ["position"]),
-    ]
-
-
-GRID_TOOLS = {"look", "pick", "place", "home", "move_tcp", "set_hand"}   # full camera frames get the grid
-
-
-def _image_content(b64, grid):
-    if grid:
-        img = cv2.imdecode(np.frombuffer(base64.standard_b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
-        if img.shape[:2] == (480, 640):
-            img = annotate(img[:, :, ::-1])[:, :, ::-1]
-            b64 = base64.standard_b64encode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])[1]).decode()
-    return {"type": "image", "data": b64, "mimeType": "image/jpeg"}
+def _data_block(text, data):
+    """The tool's data as a text block, unless the text already is that data as JSON (joint_state)."""
+    if not data:
+        return []
+    try:
+        if json.loads(text) == data:
+            return []
+    except ValueError:
+        pass
+    return [{"type": "text", "text": "datos: " + json.dumps(data, ensure_ascii=False)}]
 
 
 class Server:
@@ -145,12 +79,12 @@ class Server:
             self.log(f"conectado al servicio {self.host}:{self.port} ({self.client.backend}, brazos {self.client.arms})")
         return self.client
 
-    def arms(self):
+    def listing(self):
         try:
-            return self.robot().arms
+            return self.robot().tools()
         except ToolError as e:
-            self.log(f"sin servicio todavía ({e.message}); anuncio las dos manos")
-            return ("left", "right")
+            self.log(f"sin servicio todavía ({e.message}); anuncio el catálogo con las dos manos")
+            return [t.listing() for t in tool_catalog(("left", "right")).values()]
 
     # ------------------------------------------------------------ requests
     def handle(self, msg):
@@ -161,7 +95,7 @@ class Server:
                 "protocolVersion": v, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "g1-robot", "version": "0.1.0"}, "instructions": INSTRUCTIONS}})
         elif method == "tools/list":
-            self.send({"jsonrpc": "2.0", "id": mid, "result": {"tools": make_tools(self.arms())}})
+            self.send({"jsonrpc": "2.0", "id": mid, "result": {"tools": make_tools(self.listing())}})
         elif method == "tools/call":
             threading.Thread(target=self.call_tool, args=(mid, msg.get("params") or {}), daemon=True).start()
         elif method == "ping":
@@ -182,13 +116,16 @@ class Server:
         with self.call_lock:
             self.running[mid] = name
             try:
-                text, images = self.robot().call_raw(name, args)
-                content = ([{"type": "text", "text": text}] if text else []) + \
-                          [_image_content(b, name in GRID_TOOLS) for b in images]
-                result = {"content": content or [{"type": "text", "text": "ok"}], "isError": False}
+                r = self.robot().call_raw(name, args)
+                content = ([{"type": "text", "text": r.text}] if r.text else []) + _data_block(r.text, r.data) + \
+                          [{"type": "image", "data": b, "mimeType": "image/jpeg"} for b in r.images]
+                result = {"content": content or [{"type": "text", "text": "ok"}], "structuredContent": r.data,
+                          "isError": False}
             except ToolError as e:
                 hint = " Puedes reintentar con otros argumentos." if e.retry else ""
-                result = {"content": [{"type": "text", "text": f"Error {e.code}: {e.message}{hint}"}], "isError": True}
+                why = f" ({e.reason})" if e.reason else ""
+                result = {"content": [{"type": "text", "text": f"Error {e.code}{why}: {e.message}{hint}"}],
+                          "structuredContent": {"error": e.as_dict()}, "isError": True}
             except Exception as e:      # a bug here must not kill the server
                 self.log(f"falla en {name}: {e!r}")
                 result = {"content": [{"type": "text", "text": f"Error internal: {e}"}], "isError": True}

@@ -2,7 +2,7 @@
 
     from service_client import ServiceClient
     robot = ServiceClient("127.0.0.1", 55620, client="agent")
-    text, images = robot.call("look")
+    r = robot.call("look")          # ToolResult: r.text, r.data, r.images
 """
 import base64
 import json
@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import zmq
 
-from robot_service import ToolError, DEFAULT_PORT
+from robot_service import ToolError, ToolResult, DEFAULT_PORT
 
 
 class ServiceClient:
@@ -50,11 +50,15 @@ class ServiceClient:
     def stop(self):
         return self._control({"op": "stop"})
 
+    def tools(self):
+        """The service's tool catalog, as robot_service.ToolHost.tools() gives it."""
+        return self._control({"op": "tools"})["tools"]
+
     def call(self, name, args=None, timeout_s=None):
-        """Returns (text, images as RGB arrays). Raises ToolError. Ctrl+C during the call sends a stop
-        and waits up to 10 s for the service to report where the motion ended."""
-        text, images = self.call_raw(name, args, timeout_s)
-        return text, [self._decode(b) for b in images]
+        """Returns a ToolResult with the images as RGB arrays. Raises ToolError. Ctrl+C during the call
+        sends a stop and waits up to 10 s for the service to report where the motion ended."""
+        r = self.call_raw(name, args, timeout_s)
+        return r._replace(images=[self._decode(b) for b in r.images])
 
     def call_raw(self, name, args=None, timeout_s=None):
         """Same as call(), with the images as the service sent them (base64 JPEG)."""
@@ -70,8 +74,9 @@ class ServiceClient:
                                            "quedaron los brazos")
         if not reply.get("ok"):
             e = reply.get("error") or {}
-            raise ToolError(e.get("code", "internal"), e.get("message", "error sin mensaje"), e.get("retry", False))
-        return reply.get("text", ""), reply.get("images", [])
+            raise ToolError(e.get("code", "internal"), e.get("message", "error sin mensaje"), e.get("retry", False),
+                            e.get("reason"))
+        return ToolResult(reply.get("text", ""), reply.get("data") or {}, reply.get("images", []))
 
     def _recv(self, timeout_s):
         waited = 0.0

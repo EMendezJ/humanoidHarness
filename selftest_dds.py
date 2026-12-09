@@ -59,7 +59,7 @@ def run(a):
         u, v = project(kin.pelvis_to_cam(p), K)
         tu, tv = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), K)
         try:
-            msg, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, a.grasp)
+            msg, _, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, a.grasp)
             print("   ", msg)
             sk.place(int(round(tu)), int(round(tv)), "auto")
             time.sleep(1.0)

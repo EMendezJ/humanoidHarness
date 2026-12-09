@@ -30,7 +30,7 @@ def run(seed, scene, save_dir=None, video=None, seg=None, grasp="arriba"):
         u, v = project(kin.pelvis_to_cam(p), robot.K)
         tu, tv = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), robot.K)
         try:
-            msg, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, grasp)
+            msg, _, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, grasp)
             print("   ", msg)
             sk.place(int(round(tu)), int(round(tv)), "auto")
             robot.sleep(1.0)

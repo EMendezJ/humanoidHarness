@@ -133,7 +133,11 @@ los brazos que se mueven, la velocidad con un tope por backend y la caja de trab
 El operador arma el robot con un archivo. Un movimiento solo corre si existe `<operator-dir>/armed`. Si borras el
 archivo a medio movimiento, los brazos se quedan quietos. Ctrl+C en la terminal del servicio también los detiene.
 Con `--backend real`, `--operator-dir` es obligatorio. Los errores tienen la misma forma para todos los clientes:
-`code` (`skill`, `rejected`, `stopped`, `disarmed`, `bad_request`, `internal`), `message` y `retry`.
+`code` (`skill`, `rejected`, `stopped`, `disarmed`, `bad_request`, `internal`), `message`, `retry` y `reason`.
+Con `skill`, `reason` dice qué rechazó la llamada, por ejemplo `hand_clearance` o `unreachable` (lista en
+`skills.REASONS`). Una respuesta correcta trae `text` para el agente, `data` con los mismos datos en JSON para
+controladores y pruebas, e `images`. Cada herramienta se declara una sola vez, en `tool_catalog()` de
+`robot_service.py`.
 
 ```bash
 MUJOCO_GL=egl python robot_service.py --backend sim --scene lata_caja --operator-dir /tmp/hh_op   # terminal 1

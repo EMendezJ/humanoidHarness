@@ -13,9 +13,7 @@ robot_service.py in its own process, plus the service's own checks.
     MUJOCO_GL=egl python selftest_service.py [--seeds 2] [--scenes lata_caja] [--backend sim|fake]
 """
 import argparse
-import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -76,23 +74,22 @@ class Service:
 
 def truth(svc, cam_port=55600):
     if svc.client.backend == "sim":
-        text, _ = svc.client.call("sim_objects")
-        return {k: np.array(v) for k, v in json.loads(text).items()}
+        return {k: np.array(v) for k, v in svc.client.call("sim_objects").data.items()}
     from selftest_dds import objects
     return objects(cam_port)
 
 
 def pick_and_place(svc, kin, grasp):
     c = svc.client
-    K = np.array(json.loads(c.call("camera_info")[0])["K"])
+    K = np.array(c.call("camera_info").data["K"])
     results = []
     for (name, p), (dx, dy) in zip(truth(svc).items(), SPOTS):
         u, v = project(kin.pelvis_to_cam(p), K)
         tu, tv = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), K)
         try:
-            text, _ = c.call("pick", {"x": int(round(u)), "y": int(round(v)), "hand": "auto", "object": name,
-                                      "grasp": grasp})
-            print("   ", text)
+            r = c.call("pick", {"x": int(round(u)), "y": int(round(v)), "hand": "auto", "object": name,
+                                "grasp": grasp})
+            print("   ", r.text)
             c.call("place", {"x": int(round(tu)), "y": int(round(tv)), "hand": "auto"})
             time.sleep(1.0)
             q = truth(svc)[name]
@@ -104,11 +101,12 @@ def pick_and_place(svc, kin, grasp):
     return results
 
 
-def expect(call, code):
+def expect(call, code, reason=None):
+    """(the call failed with this code, and this reason if given; what it returned)."""
     try:
         call()
     except ToolError as e:
-        return e.code == code, f"{e.code}: {e.message}"
+        return e.code == code and (reason is None or e.reason == reason), f"{e.code} {e.reason}: {e.message}"
     return False, "no hubo error"
 
 
@@ -121,7 +119,7 @@ def checks(port, backend, scene, kin):
         ok, info = expect(lambda: c.call("pick", {"x": 9999, "y": 10, "hand": "auto", "object": "x"}), "bad_request")
         out.append(("argumentos inválidos", ok, info))
 
-        K = np.array(json.loads(c.call("camera_info")[0])["K"])
+        K = np.array(c.call("camera_info").data["K"])
         name, p = next(iter(truth(svc).items()))
         u, v = project(kin.pelvis_to_cam(p), K)
         args = {"x": int(round(u)), "y": int(round(v)), "hand": "auto", "object": name, "grasp": "arriba"}
@@ -129,9 +127,9 @@ def checks(port, backend, scene, kin):
         stopper.start()
         ok, info = expect(lambda: c.call("pick", args), "stopped")
         stopper.cancel()
-        _, imgs0 = c.call("look")
+        imgs0 = c.call("look").images
         time.sleep(1.5)
-        _, imgs1 = c.call("look")
+        imgs1 = c.call("look").images
         still = float(np.abs(imgs0[0].astype(int) - imgs1[0].astype(int)).mean())
         out.append(("stop a medio pick", ok and still < 2.0, f"{info} (cambio de imagen después: {still:.2f})"))
 
@@ -142,7 +140,7 @@ def checks(port, backend, scene, kin):
         stopper.start()
         ok, info = expect(lambda: c.call("move_tcp", target), "stopped")
         stopper.cancel()
-        tcp = np.array(json.loads(c.call("joint_state")[0])["left"]["tcp_m"])
+        tcp = np.array(c.call("joint_state").data["left"]["tcp_m"])
         short = np.linalg.norm(tcp - [0.30, 0.30, 0.20])
         out.append(("stop a medio move_tcp", ok and short > 0.03, f"{info} (quedó a {short*100:.1f} cm del objetivo)"))
 
@@ -160,26 +158,26 @@ def lowlevel(port, backend, scene, kin):
     svc = Service(port, backend, scene, 0, 0.5 if backend == "sim" else 0.4)
     try:
         c = svc.client
-        js = json.loads(c.call("joint_state")[0])
+        js = c.call("joint_state").data
         ok = all(len(js[s]["q_rad"]) == 7 and len(js[s]["tcp_m"]) == 3 and len(js[s]["hand"]) == 6
                  for s in ("left", "right"))
         out.append(("joint_state", ok, f"tcp izq {js['left']['tcp_m']}, der {js['right']['tcp_m']}"))
-        text, imgs = c.call("depth")
-        out.append(("depth", len(imgs) == 1 and imgs[0].shape[:2] == (480, 640), text[:60]))
+        r = c.call("depth")
+        out.append(("depth", len(r.images) == 1 and r.images[0].shape[:2] == (480, 640) and r.data["far_m"] > r.data["near_m"],
+                    r.text[:60]))
         ok, info = expect(lambda: c.call("move_tcp", {"x": 0.3, "y": 0.0, "z": 0.9}), "bad_request")
         out.append(("move_tcp fuera de la caja", ok, info))
 
-        K = np.array(json.loads(c.call("camera_info")[0])["K"])
+        K = np.array(c.call("camera_info").data["K"])
         name, p = next(iter(truth(svc).items()))
         u, v = project(kin.pelvis_to_cam(p), K)
-        text, _ = c.call("inspect_point", {"x": int(round(u)), "y": int(round(v))})
-        support = float(re.search(r"apoyo estimada ([-+0-9.]+)", text).group(1))
-        height = float(re.search(r"objeto ~(\d+) cm", text).group(1)) / 100
+        seen = c.call("inspect_point", {"x": int(round(u)), "y": int(round(v))}).data
+        support, height = seen["support_z"], seen["object_height_m"]
         hand = "right" if p[1] < 0 else "left"
         gz = max(support + height - 0.035, support + 0.025)
         ok, info = expect(lambda: c.call("move_tcp", {"x": float(p[0]), "y": float(p[1]), "z": gz, "hand": hand}),
-                          "skill")
-        out.append(("move_tcp contra el objeto", ok and "tocaría" in info, info))
+                          "skill", "hand_clearance")
+        out.append(("move_tcp contra el objeto", ok, info))
 
         z0 = truth(svc)[name][2]
         steps = []
@@ -196,16 +194,16 @@ def lowlevel(port, backend, scene, kin):
                     c.call("home")
             else:
                 raise ToolError("skill", "; ".join(steps))
-            text, _ = c.call("set_hand", {"hand": hand, "position": "closed", "object": name})
-            print("   ", text)
+            r = c.call("set_hand", {"hand": hand, "position": "closed", "object": name})
+            print("   ", r.text)
             c.call("move_tcp", {**pose, "z": gz + 0.12, "mode": "line"})
             time.sleep(0.5)
             lift = truth(svc)[name][2] - z0
-            held = f"sostiene '{name}'" in c.call("status")[0]
+            held = c.call("status").data["hands"][hand]["held"] == name
             out.append(("pick con move_tcp y set_hand", lift > 0.08 and held,
                         f"subió {lift*100:.1f} cm, status lo marca: {held}"))
             c.call("set_hand", {"hand": hand, "position": "open"})
-            out.append(("set_hand open suelta", "vacía" in c.call("status")[0], ""))
+            out.append(("set_hand open suelta", c.call("status").data["hands"][hand]["held"] is None, ""))
         except ToolError as e:
             out.append(("pick con move_tcp y set_hand", False, f"{e.code}: {e.message}"))
         svc.disarm()

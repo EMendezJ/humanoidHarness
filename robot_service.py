@@ -10,6 +10,9 @@ limits live here, so no agent can change them:
   - the operator's Enter before each motion (real robot, unless --auto),
   - Ctrl+C in this terminal or a "stop" on the control port freezes the arms where they are.
 
+Every tool is declared once, in tool_catalog(): its description, its argument schema, its handler and
+whether it moves the robot. robot_mcp.py and agent.py list the tools from that catalog.
+
     # simulation
     MUJOCO_GL=egl python robot_service.py --backend sim --scene lata_vaso
     # fake G1 over DDS (start fake_g1.py first)
@@ -20,9 +23,10 @@ limits live here, so no agent can change them:
     touch ~/hh_operator/armed           # the operator arms the robot; rm it to stop and disarm
 
 Protocol (ZMQ, JSON). Tool port (REQ/REP): {"tool": name, "args": {...}, "client": "..."} ->
-{"ok": true, "text": str, "images": [base64 JPEG]} or {"ok": false, "error": {"code", "message",
-"retry"}}. Control port = tool port + 1 (REQ/REP, answered while a tool runs): {"op": "stop"} or
-{"op": "info"}. service_client.py wraps both.
+{"ok": true, "text": str, "data": {...}, "images": [base64 JPEG]} or {"ok": false, "error": {"code",
+"message", "retry", "reason"}}. text is for agents (Spanish); data holds the same facts as JSON values,
+for controllers and tests. Control port = tool port + 1 (REQ/REP, answered while a tool runs):
+{"op": "stop"}, {"op": "info"} or {"op": "tools"} (the catalog). service_client.py wraps both.
 """
 import argparse
 import base64
@@ -33,76 +37,289 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
+from typing import Callable, NamedTuple
 
 import cv2
 import numpy as np
 import zmq
 
 from kinematics import G1Kinematics
-from skills import Skills, SkillError, OperatorRejected, Stopped, GRASPS, WORKSPACE
+from skills import Skills, SkillError, OperatorRejected, Stopped, GRASPS, WORKSPACE, annotate
 from hand_model import OPEN as HAND_OPEN, CLOSED as HAND_CLOSED
 
 DEFAULT_PORT = 55620
 SPEED_CAP = {"sim": 2.0, "fake": 1.0, "real": 1.0}   # rad/s; real = robot_real.MAX_TARGET_SPEED
 SPEED_DEFAULT = {"sim": 1.0, "fake": 0.4, "real": 0.4}
-MOTION_TOOLS = {"pick", "place", "home", "move_tcp", "set_hand"}
 IMG_W, IMG_H = 640, 480
 HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED}
 
 
 class ToolError(Exception):
-    """Error shape every client sees. retry: the agent can try again with other arguments."""
-    def __init__(self, code, message, retry=False):
+    """Error shape every client sees. retry: the agent can try again with other arguments. reason: with
+    code "skill", what refused the call (skills.REASONS), so a controller reacts without reading the
+    message."""
+    def __init__(self, code, message, retry=False, reason=None):
         super().__init__(message)
-        self.code, self.message, self.retry = code, message, retry
+        self.code, self.message, self.retry, self.reason = code, message, retry, reason
 
     def as_dict(self):
-        return {"code": self.code, "message": self.message, "retry": self.retry}
+        return {"code": self.code, "message": self.message, "retry": self.retry, "reason": self.reason}
+
+
+class ToolResult(NamedTuple):
+    """What every tool returns. text: for agents, in Spanish. data: the same facts as JSON values.
+    images: RGB arrays (base64 JPEG on the wire)."""
+    text: str
+    data: dict
+    images: list
+
+
+# ==================================================================== the tool catalog
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    level: str          # high: plans the motion itself. low: direct control, same checks. internal: tests, recordings
+    description: str    # what agents read, in Spanish
+    params: dict        # JSON Schema properties; "default" fills an optional argument that is missing
+    required: tuple
+    run: Callable       # run(host, args) -> (text, data, images); args already checked against params
+    motion: bool = False  # moves the robot: needs the operator switch, and a stop applies
+    grid: bool = False    # the full camera frames it returns get the pixel grid that agents point with
+
+    def schema(self):
+        return {"type": "object", "properties": self.params, "required": list(self.required),
+                "additionalProperties": False}
+
+    def listing(self):
+        return {"name": self.name, "level": self.level, "description": self.description,
+                "inputSchema": self.schema()}
+
+
+def _look(h, a):
+    return h.skills.status(), {"hands": h.skills.hands()}, [h.skills.look()]
+
+
+def _status(h, a):
+    return h.skills.status(), {"hands": h.skills.hands()}, []
+
+
+def _inspect_point(h, a):
+    return h.skills.inspect_point(a["x"], a["y"])
+
+
+def _pick(h, a):
+    return h.skills.pick(a["x"], a["y"], a["hand"], a["object"], a["grasp"])
+
+
+def _place(h, a):
+    return h.skills.place(a["x"], a["y"], a["hand"])
+
+
+def _home(h, a):
+    return h.skills.home()
+
+
+def _joint_state(h, a):
+    js = _plain(h.skills.joint_state())
+    return json.dumps(js), js, []
+
+
+def _depth(h, a):
+    return h.skills.depth_view()
+
+
+def _move_tcp(h, a):
+    p = [float(a["x"]), float(a["y"]), float(a["z"])]
+    return h.skills.move_tcp(h.one_hand(a["hand"]), p, a["grasp"], float(a["pitch"]), float(a["yaw"]), a["mode"],
+                             float(a["clear_radius"]))
+
+
+def _set_hand(h, a):
+    pos = a["position"]
+    q6 = HAND_PRESETS[pos] if isinstance(pos, str) else np.array(pos, float)
+    return h.skills.set_hand_to(h.one_hand(a["hand"]), q6, a["object"])
+
+
+def _camera_info(h, a):
+    _, _, K = h.robot.rgbd()
+    data = {"K": np.asarray(K).tolist(), "width": IMG_W, "height": IMG_H}
+    return json.dumps(data), data, []
+
+
+def _sim_objects(h, a):
+    if not hasattr(h.robot, "object_positions"):
+        raise ToolError("bad_request", "sim_objects solo existe en la simulación")
+    data = {k: np.asarray(v).tolist() for k, v in h.robot.object_positions().items()}
+    return json.dumps(data), data, []
+
+
+def _feed(h, a):
+    if hasattr(h.robot, "feed_add"):
+        h.robot.feed_add(a["kind"], a["text"][:4000], a["hold"])
+    return "", {}, []
+
+
+def tool_catalog(arms):
+    """name -> Tool, for a session in which the arms `arms` can move."""
+    xy = {"x": {"type": "integer", "minimum": 0, "maximum": IMG_W - 1, "description": f"Columna del píxel, 0-{IMG_W - 1}"},
+          "y": {"type": "integer", "minimum": 0, "maximum": IMG_H - 1, "description": f"Fila del píxel, 0-{IMG_H - 1}"}}
+    hand = {"type": "string", "enum": ["auto", *arms], "default": "auto",
+            "description": "Mano a usar. auto = la del lado del objeto, o la única disponible. Elige una "
+                           "explícitamente si el destino queda del otro lado."}
+    grasp = {"type": "string", "enum": list(GRASPS), "default": "arriba",
+             "description": "arriba: palma hacia la mesa, envuelve la parte de arriba del objeto. "
+                            "lado: palma de lado, rodea el cuerpo del objeto por su lado exterior."}
+    obj = {"type": "string", "minLength": 1, "maxLength": 40, "description": "Nombre corto del objeto"}
+
+    def coord(k, what):
+        lo, hi = WORKSPACE[k]
+        return {"type": "number", "minimum": lo, "maximum": hi,
+                "description": f"{what}, en metros, marco de la pelvis ({lo} a {hi})"}
+
+    tools = [
+        Tool("look", "high", "Toma una foto nueva de la cámara de la cabeza y reporta qué sostiene cada mano.",
+             {}, (), _look, grid=True),
+        Tool("status", "high", "Dice qué sostiene cada mano. No toma foto.", {}, (), _status),
+        Tool("inspect_point", "high",
+             "Muestra un recorte ampliado x3 alrededor de un píxel, con una cruz, y dice su posición 3D en el marco "
+             "de la pelvis, la altura del objeto y qué mano lo alcanza. No mueve el robot.",
+             xy, ("x", "y"), _inspect_point),
+        Tool("pick", "high",
+             "Agarra el objeto que está en ese píxel: abre la mano, la lleva sobre el objeto, cierra y lo levanta "
+             "10 a 20 cm (más si hay objetos altos cerca). Regresa una foto nueva y si los dedos hicieron contacto.",
+             {**xy, "hand": hand, "object": obj, "grasp": grasp}, ("x", "y", "object"), _pick, motion=True, grid=True),
+        Tool("place", "high",
+             "Lleva el objeto sostenido sobre ese píxel, lo baja hasta la superficie, lo suelta y regresa el brazo "
+             "a la pose de espera. Regresa una foto nueva.",
+             {**xy, "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
+             ("x", "y"), _place, motion=True, grid=True),
+        Tool("home", "high",
+             "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista de la cámara).",
+             {}, (), _home, motion=True, grid=True),
+        Tool("joint_state", "low",
+             "Lee el estado de los brazos: ángulos medidos y comandados (rad), posición (m) y orientación (grados) "
+             "del punto de la herramienta en el marco de la pelvis, dedos (0 abierto, 1 cerrado) y qué sostiene "
+             "cada mano. No mueve el robot.", {}, (), _joint_state),
+        Tool("depth", "low",
+             "Imagen de profundidad de la cámara en colores (rojo cerca, azul lejos) y su rango en metros. "
+             "No mueve el robot.", {}, (), _depth),
+        Tool("move_tcp", "low",
+             "Mueve el punto de la herramienta de una mano (entre los dedos, ~3.5 cm bajo la palma) a una posición "
+             "3D. Revisa choques con el robot, la mesa y los objetos antes de mover. Regresa una foto nueva y "
+             "dónde quedó la mano.",
+             {"x": coord("x", "Adelante"), "y": coord("y", "Izquierda (+) o derecha (-)"),
+              "z": coord("z", "Altura sobre la pelvis"), "hand": hand, "grasp": grasp,
+              "pitch": {"type": "number", "minimum": -10, "maximum": 70, "default": 0.0,
+                        "description": "Inclinación de los dedos hacia abajo, en grados (0 por defecto)"},
+              "yaw": {"type": "number", "minimum": -60, "maximum": 60, "default": 0.0,
+                      "description": "Giro de los dedos hacia el centro del cuerpo, en grados (0 por defecto)"},
+              "mode": {"type": "string", "enum": ["free", "line"], "default": "free",
+                       "description": "free: movimiento articular (por defecto). line: línea recta, para bajar o "
+                                      "subir junto a un objeto."},
+              "clear_radius": {"type": "number", "minimum": 0, "maximum": 0.08, "default": 0.0,
+                               "description": "Radio en metros alrededor del objetivo donde la mano puede entrar "
+                                              "junto a un objeto (como pick). 0 = no tocar nada (por defecto)."}},
+             ("x", "y", "z"), _move_tcp, motion=True, grid=True),
+        Tool("set_hand", "low",
+             "Pone los dedos de una mano en una posición. Abrir una mano que sostiene algo lo suelta. Cerrar con "
+             "'object' y con contacto en los dedos marca la mano como sosteniendo ese objeto.",
+             {"hand": hand,
+              "position": {"oneOf": [{"type": "string", "enum": list(HAND_PRESETS)},
+                                     {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+                                      "minItems": 6, "maxItems": 6}],
+                           "description": "open, closed, o 6 valores de 0 (abierto) a 1 (cerrado): rotación del "
+                                          "pulgar, pulgar, índice, medio, anular, meñique."},
+              "object": {**obj, "description": "Nombre del objeto que la mano agarra al cerrar"}},
+             ("position",), _set_hand, motion=True, grid=True),
+        Tool("camera_info", "internal", "Matriz K de la cámara y tamaño de la imagen.", {}, (), _camera_info),
+        Tool("sim_objects", "internal", "Posición real de cada objeto, solo en la simulación (pruebas).",
+             {}, (), _sim_objects),
+        Tool("feed", "internal", "Texto para el panel de razonamiento de las grabaciones de la simulación. "
+             "No mueve nada.",
+             {"kind": {"type": "string", "minLength": 1, "maxLength": 16},
+              "text": {"type": "string", "minLength": 0, "maxLength": 1_000_000, "default": ""},
+              "hold": {"type": "boolean", "default": True}},
+             ("kind",), _feed),
+    ]
+    return {t.name: t for t in tools}
 
 
 # ==================================================================== argument checks
-def _int(args, key, lo, hi):
-    v = args.get(key)
-    if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
-        raise ToolError("bad_request", f"'{key}' debe ser un entero entre {lo} y {hi}")
-    return v
+# Only the JSON Schema keywords the catalog uses: type, enum, oneOf, minimum/maximum, minLength/maxLength,
+# items, minItems/maxItems.
+def _valid(v, spec):
+    if "oneOf" in spec:
+        return any(_valid(v, s) for s in spec["oneOf"])
+    t = spec["type"]
+    if t == "boolean":
+        return isinstance(v, bool)
+    if t == "string":
+        return (isinstance(v, str) and spec.get("minLength", 1) <= len(v) <= spec["maxLength"]
+                if "enum" not in spec else isinstance(v, str) and v in spec["enum"])
+    if t == "array":
+        return (isinstance(v, list) and spec["minItems"] <= len(v) <= spec["maxItems"]
+                and all(_valid(x, spec["items"]) for x in v))
+    number = isinstance(v, (int, float)) and not isinstance(v, bool)
+    if t == "integer":
+        number = number and isinstance(v, int)
+    return number and spec["minimum"] <= v <= spec["maximum"]     # NaN fails here too
 
 
-def _choice(args, key, options, default=None):
-    v = args.get(key, default)
-    if v not in options:
-        raise ToolError("bad_request", f"'{key}' debe ser uno de {list(options)}")
-    return v
+def _expected(spec):
+    """What spec accepts, in the words of the bad_request message."""
+    if "oneOf" in spec:
+        return " o ".join(_expected(s) for s in spec["oneOf"])
+    t = spec["type"]
+    if "enum" in spec:
+        return f"uno de {spec['enum']}"
+    if t == "boolean":
+        return "true o false"
+    if t == "integer":
+        return f"un entero entre {spec['minimum']} y {spec['maximum']}"
+    if t == "number":
+        return f"un número entre {spec['minimum']} y {spec['maximum']}"
+    if t == "string":
+        return f"texto de {spec.get('minLength', 1)} a {spec['maxLength']} caracteres"
+    it = spec["items"]
+    return f"una lista de {spec['minItems']} números entre {it['minimum']} y {it['maximum']}"
 
 
-def _float(args, key, lo, hi, default=None):
-    v = args.get(key, default)
-    if not isinstance(v, (int, float)) or isinstance(v, bool) or not lo <= v <= hi:
-        raise ToolError("bad_request", f"'{key}' debe ser un número entre {lo} y {hi}")
-    return float(v)
+def check_args(tool, args):
+    """The arguments of a call to `tool`, checked against its schema and completed with the defaults.
+    Raises ToolError bad_request."""
+    unknown = sorted(set(args) - set(tool.params))
+    if unknown:
+        raise ToolError("bad_request", f"{tool.name} no tiene los argumentos {unknown}; usa {sorted(tool.params)}")
+    out = {}
+    for key, spec in tool.params.items():
+        if key not in args:
+            if key in tool.required:
+                raise ToolError("bad_request", f"falta '{key}': debe ser {_expected(spec)}")
+            out[key] = spec.get("default")
+        elif not _valid(args[key], spec):
+            raise ToolError("bad_request", f"'{key}' debe ser {_expected(spec)}")
+        else:
+            out[key] = args[key]
+    return out
 
 
-def _hand_q6(args):
-    v = args.get("position")
-    if isinstance(v, str) and v in HAND_PRESETS:
-        return HAND_PRESETS[v]
-    if (isinstance(v, list) and len(v) == 6
-            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in v)):
-        return np.array(v, float)
-    raise ToolError("bad_request", f"'position' debe ser uno de {list(HAND_PRESETS)} o una lista de 6 números "
-                                   "entre 0 (abierto) y 1 (cerrado)")
-
-
-def _text(args, key, default, max_len=40):
-    v = args.get(key, default)
-    if not isinstance(v, str) or not 0 < len(v) <= max_len:
-        raise ToolError("bad_request", f"'{key}' debe ser texto de 1 a {max_len} caracteres")
-    return v
+def _plain(x):
+    """x with numpy values turned into JSON values."""
+    if isinstance(x, dict):
+        return {str(k): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return _plain(x.tolist())
+    if isinstance(x, np.generic):
+        return x.item()
+    return x
 
 
 # ==================================================================== the tool host
 class ToolHost:
-    """Runs tool calls on Skills with the service's checks. Used in-process by agent.py too."""
+    """Runs the catalog's tools on Skills with the service's checks. Used in-process by agent.py too."""
 
     def __init__(self, skills, backend, operator_dir=None, audit_dir=None, log=print, unattended=False):
         """unattended (sim and fake only): no Enter at start-up and no lowering at the end."""
@@ -111,6 +328,7 @@ class ToolHost:
         self.skills, self.robot, self.backend = skills, skills.robot, backend
         self.unattended = unattended
         self.arms = tuple(skills.arms)
+        self.catalog = tool_catalog(self.arms)
         self.operator_dir = os.path.expanduser(operator_dir) if operator_dir else None
         self.audit_dir = audit_dir
         self.stop = skills.stop if skills.stop is not None else threading.Event()
@@ -122,6 +340,10 @@ class ToolHost:
             os.makedirs(self.operator_dir, exist_ok=True)
         if audit_dir:
             os.makedirs(audit_dir, exist_ok=True)
+
+    def tools(self):
+        """The catalog as agents see it: every tool but the internal ones."""
+        return [t.listing() for t in self.catalog.values() if t.level != "internal"]
 
     # ------------------------------------------------------------ operator switch
     def armed(self):
@@ -136,71 +358,32 @@ class ToolHost:
 
     # ------------------------------------------------------------ tools
     def call(self, name, args=None, client=""):
-        """Returns (text, images). Raises ToolError."""
+        """Returns a ToolResult. Raises ToolError."""
         args = dict(args or {})
         t0 = time.time()
         try:
-            text, images = self._dispatch(name, args)
-            self._audit(client, name, args, t0, text=text, images=images)
-            return text, images
+            tool = self.catalog.get(name)
+            if tool is None:
+                raise ToolError("bad_request", f"herramienta desconocida '{name}'")
+            checked = check_args(tool, args)
+            if tool.motion:
+                text, data, images = self._motion(name, tool.run, self, checked)
+                data = {**data, "hands": self.skills.hands()}
+                if name != "home":
+                    text += " " + self.skills.status()
+            else:
+                text, data, images = self._run(tool.run, self, checked)
+            data = _plain(data)
         except ToolError as e:
             self._audit(client, name, args, t0, error=e)
             raise
+        self._audit(client, name, args, t0, text=text, data=data, images=images)
+        if tool.grid:
+            images = [annotate(i) if i.shape[:2] == (IMG_H, IMG_W) else i for i in images]
+        return ToolResult(text, data, list(images))
 
-    def _dispatch(self, name, args):
-        sk = self.skills
-        if name == "status":
-            return sk.status(), []
-        if name == "look":
-            return sk.status(), [sk.look()]
-        if name == "inspect_point":
-            return self._run(sk.inspect_point, _int(args, "x", 0, IMG_W - 1), _int(args, "y", 0, IMG_H - 1))
-        if name == "joint_state":
-            return json.dumps(sk.joint_state()), []
-        if name == "depth":
-            return self._run(sk.depth_view)
-        if name == "camera_info":
-            _, _, K = self.robot.rgbd()
-            return json.dumps({"K": np.asarray(K).tolist(), "width": IMG_W, "height": IMG_H}), []
-        if name == "feed":            # sim recordings: text for the reasoning panel; moves nothing
-            if hasattr(self.robot, "feed_add"):
-                self.robot.feed_add(_text(args, "kind", "said", 16), str(args.get("text", ""))[:4000],
-                                    bool(args.get("hold", True)))
-            return "", []
-        if name == "sim_objects":     # ground truth for tests, simulation only
-            if not hasattr(self.robot, "object_positions"):
-                raise ToolError("bad_request", "sim_objects solo existe en la simulación")
-            return json.dumps({k: np.asarray(v).tolist() for k, v in self.robot.object_positions().items()}), []
-        if name in MOTION_TOOLS:
-            hand = ("auto",) + self.arms
-            if name == "pick":
-                call = (sk.pick, _int(args, "x", 0, IMG_W - 1), _int(args, "y", 0, IMG_H - 1),
-                        _choice(args, "hand", hand, "auto"), _text(args, "object", "objeto"),
-                        _choice(args, "grasp", GRASPS, "arriba"))
-            elif name == "place":
-                call = (sk.place, _int(args, "x", 0, IMG_W - 1), _int(args, "y", 0, IMG_H - 1),
-                        _choice(args, "hand", hand, "auto"))
-            elif name == "move_tcp":
-                p = [_float(args, k, *WORKSPACE[k]) for k in "xyz"]
-                call = (sk.move_tcp, self._side(args, hand), p, _choice(args, "grasp", GRASPS, "arriba"),
-                        _float(args, "pitch", -10, 70, 0.0), _float(args, "yaw", -60, 60, 0.0),
-                        _choice(args, "mode", ("free", "line"), "free"),
-                        _float(args, "clear_radius", 0.0, 0.08, 0.0))
-            elif name == "set_hand":
-                q6 = _hand_q6(args)
-                obj = _text(args, "object", "-") if "object" in args else None
-                call = (sk.set_hand_to, self._side(args, hand), q6, obj)
-            else:
-                call = (sk.home,)
-            text, images = self._motion(name, *call)
-            if name != "home":
-                text += " " + sk.status()
-            return text, images
-        raise ToolError("bad_request", f"herramienta desconocida '{name}'")
-
-    def _side(self, args, options):
+    def one_hand(self, side):
         """Low-level tools name one hand; auto is allowed only when one arm can move."""
-        side = _choice(args, "hand", options, "auto")
         if side == "auto":
             if len(self.arms) > 1:
                 raise ToolError("bad_request", "hay dos brazos libres: 'hand' debe ser left o right")
@@ -213,7 +396,7 @@ class ToolHost:
         except ToolError:
             raise
         except SkillError as e:
-            raise ToolError("skill", str(e), retry=True)
+            raise ToolError("skill", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
             raise ToolError("internal", f"falla interna del robot: {e}")
@@ -229,6 +412,8 @@ class ToolHost:
         self.busy = name
         try:
             return fn(*a)
+        except ToolError:
+            raise
         except KeyboardInterrupt:       # Ctrl+C in the terminal that runs this host
             self.freeze()
             raise ToolError("stopped", "el operador detuvo el movimiento con Ctrl+C; los brazos quedaron quietos "
@@ -239,7 +424,7 @@ class ToolHost:
         except OperatorRejected as e:
             raise ToolError("rejected", str(e))
         except SkillError as e:
-            raise ToolError("skill", str(e), retry=True)
+            raise ToolError("skill", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
             self.freeze()
@@ -255,7 +440,7 @@ class ToolHost:
         self.log("[detenido: brazos quietos en su posición actual]")
 
     # ------------------------------------------------------------ audit log
-    def _audit(self, client, name, args, t0, text=None, images=(), error=None):
+    def _audit(self, client, name, args, t0, text=None, data=None, images=(), error=None):
         if not self.audit_dir or name == "feed":
             return
         files = []
@@ -265,7 +450,7 @@ class ToolHost:
             cv2.imwrite(os.path.join(self.audit_dir, f), img[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88])
             files.append(f)
         rec = dict(t=t0, dt=round(time.time() - t0, 3), client=client, tool=name, args=args,
-                   ok=error is None, text=text, images=files, error=error.as_dict() if error else None)
+                   ok=error is None, text=text, data=data, images=files, error=error.as_dict() if error else None)
         with open(os.path.join(self.audit_dir, "audit.jsonl"), "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
 
@@ -419,6 +604,8 @@ def _control_loop(host, ctx, endpoint, info):
             sock.send_json({"ok": True, "busy": host.busy})
         elif op == "info":
             sock.send_json({"ok": True, **info, "busy": host.busy, "armed": host.armed()})
+        elif op == "tools":
+            sock.send_json({"ok": True, "tools": host.tools()})
         else:
             sock.send_json({"ok": False, "error": {"code": "bad_request", "message": f"op desconocida {op}",
                                                    "retry": False}})
@@ -450,8 +637,8 @@ def serve(host, bind, port):
         if name not in ("feed",):
             print(f"\033[36m→ {client or '?'}: {name}({json.dumps(args, ensure_ascii=False)})\033[0m")
         try:
-            text, images = host.call(name, args, client)
-            reply = {"ok": True, "text": text, "images": [_encode(i) for i in images]}
+            r = host.call(name, args, client)
+            reply = {"ok": True, "text": r.text, "data": r.data, "images": [_encode(i) for i in r.images]}
         except ToolError as e:
             reply = {"ok": False, "error": e.as_dict()}
             print(f"\033[33m  {e.code}: {e.message}\033[0m")

@@ -5,7 +5,12 @@ Terms as this project uses them. Use these words in code, issues and docs.
 - Robot service: `robot_service.py`, the one process that commands the robot and owns the safety limits.
 - Tool: one call that the robot service accepts, such as `pick` or `move_tcp`. High-level tools (`look`,
   `inspect_point`, `pick`, `place`, `home`, `status`) plan the motion themselves. Low-level tools
-  (`joint_state`, `depth`, `move_tcp`, `set_hand`) give direct control, with the same checks.
+  (`joint_state`, `depth`, `move_tcp`, `set_hand`) give direct control, with the same checks. Each tool is
+  declared once, in `tool_catalog()` in `robot_service.py`.
+- Tool result: what every tool returns. `text` is Spanish for agents, `data` holds the same facts as JSON values
+  for controllers and tests, and `images` holds the camera images.
+- Reason code: why a tool refused, such as `hand_clearance` or `unreachable`. It is `SkillError.reason`, and the
+  `reason` of a `skill` error. The list is `skills.REASONS`.
 - Skill: a task step that works on its own, such as "open the lid". Verified when it succeeded in 2 unattended
   runs. Not the same as `skills.py`, which holds the motion primitives behind the tools.
 - Controller: `code/<task>/controller.py`, a compiled skill. Plain Python that calls only service tools, with

@@ -26,7 +26,6 @@ import anthropic
 import cv2
 
 from robot_service import ToolError, add_backend_args, build_host, run_dir
-from skills import annotate
 
 MODEL = "claude-fable-5-2"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -61,8 +60,6 @@ una vez ajustando el punto o explica qué pasó. Si el operador rechaza un movim
 
 Antes de cada acción física di en una frase corta qué vas a hacer. Habla en español, breve y claro."""
 
-XY = {"x": {"type": "integer", "description": "Columna del píxel, 0-639"},
-      "y": {"type": "integer", "description": "Fila del píxel, 0-479"}}
 ARMS_NOTE = {
     ("left", "right"): "",
     ("left",): "\n\nEn esta sesión solo se mueve la mano IZQUIERDA; la derecha está bloqueada y no se puede usar. "
@@ -72,38 +69,18 @@ ARMS_NOTE = {
 }
 
 
-def hand_schema(arms):
-    return {"type": "string", "enum": ["auto", *arms],
-            "description": "Mano a usar. auto = la del lado del objeto (o la única disponible). Elige una "
-                           "explícitamente si el destino queda del otro lado."}
+# Strict tools accept no numeric or length limits; the service still checks them.
+STRICT_DROP = ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "default")
 
 
-def _tool(name, description, props=None, required=()):
-    return {"name": name, "description": description, "strict": True,
-            "input_schema": {"type": "object", "properties": props or {}, "required": list(required),
+def strict_tool(t):
+    """Anthropic strict tool from an entry of the service's catalog. Every parameter is required, so Fable
+    always names the hand and the grasp."""
+    props = {k: {kk: vv for kk, vv in v.items() if kk not in STRICT_DROP}
+             for k, v in t["inputSchema"]["properties"].items()}
+    return {"name": t["name"], "description": t["description"], "strict": True,
+            "input_schema": {"type": "object", "properties": props, "required": list(props),
                              "additionalProperties": False}}
-
-
-def make_tools(arms):
-    HAND = hand_schema(arms)
-    return [
-        _tool("look", "Toma una foto nueva de la cámara de la cabeza y reporta qué sostiene cada mano."),
-        _tool("inspect_point", "Muestra un recorte ampliado x3 alrededor de un píxel, con una cruz, y dice su "
-              "posición 3D, la altura del objeto y qué mano lo alcanza. No mueve el robot.",
-              XY, ["x", "y"]),
-        _tool("pick", "Agarra el objeto que está en ese píxel: abre la mano, la lleva sobre el objeto, cierra y lo "
-              "levanta 10 a 20 cm (más si hay objetos altos cerca). Regresa una foto nueva y si los dedos hicieron contacto.",
-              {**XY, "hand": HAND, "object": {"type": "string", "description": "Nombre corto del objeto"},
-               "grasp": {"type": "string", "enum": ["arriba", "lado"],
-                         "description": "arriba: palma hacia la mesa, envuelve la parte de arriba del objeto. "
-                                        "lado: palma de lado, rodea el cuerpo del objeto por su lado exterior."}},
-              ["x", "y", "hand", "object", "grasp"]),
-        _tool("place", "Lleva el objeto sostenido sobre ese píxel, lo baja hasta la superficie, lo suelta y "
-              "regresa el brazo a la pose de espera. Regresa una foto nueva.",
-              {**XY, "hand": {**HAND, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
-              ["x", "y", "hand"]),
-        _tool("home", "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista de la cámara)."),
-    ]
 
 
 class Session:
@@ -112,7 +89,7 @@ class Session:
         self.robot, self.effort, self.fast = robot, effort, fast
         # Fixed for the whole session (prompt cache + preserved thinking need an unchanged prefix).
         self.system = SYSTEM + ARMS_NOTE[tuple(robot.arms)]
-        self.tools = make_tools(robot.arms)
+        self.tools = [strict_tool(t) for t in robot.tools() if t["level"] == "high"]
         self.run_dir = run_dir
         self.max_tokens = max_tokens
         self.client = anthropic.Anthropic()
@@ -121,8 +98,8 @@ class Session:
         self.n_img = 0
 
     # ---------------------------------------------------------------- helpers
-    def _image_block(self, rgb, grid=True):
-        img = annotate(rgb) if grid else rgb
+    def _image_block(self, img):
+        """img: RGB as the service returns it (camera frames already carry the pixel grid)."""
         self.n_img += 1
         path = os.path.join(self.run_dir, f"img_{self.n_img:03d}.jpg")
         cv2.imwrite(path, img[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 88])
@@ -137,11 +114,8 @@ class Session:
     def _run_tool(self, name, args):
         if name not in {t["name"] for t in self.tools}:
             raise ToolError("bad_request", f"herramienta desconocida {name}")
-        text, images = self.robot.call(name, args)
-        content = [{"type": "text", "text": text}]
-        for img in images:
-            content.append(self._image_block(img, grid=img.shape[:2] == (480, 640)))
-        return content
+        r = self.robot.call(name, args)
+        return [{"type": "text", "text": r.text}] + [self._image_block(img) for img in r.images]
 
     def _account(self, msg):
         u = msg.usage
@@ -155,11 +129,11 @@ class Session:
 
     # ---------------------------------------------------------------- the loop
     def user_turn(self, text):
-        status, images = self.robot.call("look")
+        now = self.robot.call("look")
         self.messages.append({"role": "user", "content": [
             {"type": "text", "text": text},
-            {"type": "text", "text": f"Estado actual: {status} Imagen actual de la cámara:"},
-            self._image_block(images[0]),
+            {"type": "text", "text": f"Estado actual: {now.text} Imagen actual de la cámara:"},
+            self._image_block(now.images[0]),
         ]})
         self._log(role="user", text=text)
         self._feed("user", text)
