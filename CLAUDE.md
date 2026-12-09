@@ -1,0 +1,73 @@
+# humanoidHarness
+
+An LLM agent drives a Unitree G1 humanoid with BrainCo Revo2 hands for table-top manipulation. The robot hangs
+from a crane in debug mode and works on a table at hip height. Everything runs in MuJoCo simulation today. The
+real G1 deploy is in progress. Two people work on this repo: EMendezJ (owner) and Pedro.
+
+## The problem
+
+A robot that a person can give a new household task to in plain words, without reprogramming. Two needs pull in
+opposite directions:
+
+- Steps that change every time (where the clothes landed, which object is which) need an agent that looks at
+  the camera and reasons.
+- Steps that are the same every time (open a door, press a button) need a deterministic program: same result
+  every run, no AI cost per run.
+
+The project answer: the agent explores a new task once, then compiles the steps that worked into a verified
+skill (a plain Python controller). Later runs call the skill and use the agent only for the changing steps.
+The final proof is a table-top laundry task. See `docs/ROADMAP.md`.
+
+## Architecture: three layers
+
+1. Robot service (`robot_service.py`): the only process that commands the robot. It owns every safety
+   limit: workspace box, joint speed cap, collision checks, the operator's arm switch, stop and audit log.
+2. Workspace (task 3.3, not built yet): memory, verified skills and compiled controllers.
+3. Agent: `agent.py` (Fable 5.2, fixed tools, no file access) or any MCP agent through `robot_mcp.py`
+   (Claude Code today, FreeHand later).
+
+Agents reach the robot only through tools (ZMQ via `service_client.py`, or MCP via `robot_mcp.py`). The why is
+in `docs/adr/`.
+
+## Rules
+
+- A new robot ability is a new service tool: add it to `ToolHost._dispatch` in `robot_service.py`, built on
+  `Skills` in `skills.py`, so it gets the same argument checks, collision checks, operator switch, stop and
+  audit as `pick`. Expose it in `robot_mcp.py` too.
+- Safety limits (`WORKSPACE`, `SPEED_CAP`, `HAND_CLEARANCE`, the operator switch) change only with a human's
+  explicit decision. Propose the change and wait.
+- Agents run `--backend sim` or `--backend fake`. `--backend real` runs only when a human operator starts it in
+  the lab, with the G1 on the crane and the R3 remote in hand.
+- Messages that the robot returns to an agent are in Spanish. Code comments, commit messages and these docs
+  are in English. The README is in Spanish.
+- `main` is the stable branch. Work happens on a branch and is merged after both people agree.
+
+## Run and test
+
+In this lab's dev container (`vanttec-dev`), load the environment first. Other setups: README, "Instalación".
+
+```bash
+docker exec -it vanttec-dev bash
+source /opt/ros/humble/setup.bash; source /opt/humanoid/venv/bin/activate
+cd /vanttec/humanoide/humanoidHarness; export MUJOCO_GL=egl
+```
+
+A change to `skills.py`, `robot_service.py` or `robot_sim.py` is done when these pass:
+
+```bash
+python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12
+python selftest_service.py --seeds 1     # same through the service, plus stop, switch and low-level tools: 19/19
+```
+
+Other tests: `selftest_errors.py` (calibration error tolerance), `selftest_dds.py` and
+`selftest_service.py --backend fake` (real-robot code against `fake_g1.py` over DDS).
+
+## Agent skills
+
+### Issue tracker
+
+Work items are GitHub issues in EMendezJ/humanoidHarness; `docs/ROADMAP.md` sets their order. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
