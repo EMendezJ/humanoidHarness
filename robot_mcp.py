@@ -119,13 +119,14 @@ class Server:
                 r = self.robot().call_raw(name, args)
                 content = ([{"type": "text", "text": r.text}] if r.text else []) + _data_block(r.text, r.data) + \
                           [{"type": "image", "data": b, "mimeType": "image/jpeg"} for b in r.images]
-                result = {"content": content or [{"type": "text", "text": "ok"}], "structuredContent": r.data,
-                          "isError": False}
+                # No structuredContent: with it, Claude Code shows the model only that JSON and the images,
+                # and drops the Spanish text. The data goes in the "datos:" text block instead.
+                result = {"content": content or [{"type": "text", "text": "ok"}], "isError": False}
             except ToolError as e:
                 hint = " Puedes reintentar con otros argumentos." if e.retry else ""
                 why = f" ({e.reason})" if e.reason else ""
                 result = {"content": [{"type": "text", "text": f"Error {e.code}{why}: {e.message}{hint}"}],
-                          "structuredContent": {"error": e.as_dict()}, "isError": True}
+                          "isError": True}
             except Exception as e:      # a bug here must not kill the server
                 self.log(f"falla en {name}: {e!r}")
                 result = {"content": [{"type": "text", "text": f"Error internal: {e}"}], "isError": True}

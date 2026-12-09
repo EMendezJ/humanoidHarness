@@ -304,8 +304,11 @@ def check_args(tool, args):
     return out
 
 
+FLOAT_DECIMALS = 4      # 0.1 mm for meters; keeps the data short for agents
+
+
 def _plain(x):
-    """x with numpy values turned into JSON values."""
+    """x with numpy values turned into JSON values, and floats rounded to FLOAT_DECIMALS."""
     if isinstance(x, dict):
         return {str(k): _plain(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -313,7 +316,9 @@ def _plain(x):
     if isinstance(x, np.ndarray):
         return _plain(x.tolist())
     if isinstance(x, np.generic):
-        return x.item()
+        return _plain(x.item())
+    if isinstance(x, float):
+        return round(x, FLOAT_DECIMALS)
     return x
 
 
