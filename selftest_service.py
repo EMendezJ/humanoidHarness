@@ -176,7 +176,7 @@ def lowlevel(port, backend, scene, kin):
         hand = "right" if p[1] < 0 else "left"
         gz = max(support + height - 0.035, support + 0.025)
         ok, info = expect(lambda: c.call("move_tcp", {"x": float(p[0]), "y": float(p[1]), "z": gz, "hand": hand}),
-                          "skill", "hand_clearance")
+                          "refused", "hand_clearance")
         out.append(("move_tcp contra el objeto", ok, info))
 
         z0 = truth(svc)[name][2]
@@ -193,7 +193,7 @@ def lowlevel(port, backend, scene, kin):
                     steps.append(f"pitch {pitch} yaw {yaw}: {e.message[:70]}")
                     c.call("home")
             else:
-                raise ToolError("skill", "; ".join(steps))
+                raise ToolError("refused", "; ".join(steps))
             r = c.call("set_hand", {"hand": hand, "position": "closed", "object": name})
             print("   ", r.text)
             c.call("move_tcp", {**pose, "z": gz + 0.12, "mode": "line"})

@@ -16,7 +16,8 @@ box, the joint speed cap per backend, collision checks, the operator's arm switc
 stop, and the audit log in `runs/<date>_service_<backend>/audit.jsonl`. Errors have one shape for every client:
 `code` (`skill`, `rejected`, `stopped`, `disarmed`, `bad_request`, `internal`, `unavailable`), `message`, `retry`.
 
-Amended 2026-12-09: errors also carry `reason` (a reason code from `motion.REASONS` when `code` is `skill`), and
+Amended 2026-12-09: the code `skill` is now `refused`, because in GLOSSARY.md a skill is a verified task step.
+Errors also carry `reason` (a reason code from `motion.REASONS` when `code` is `refused`), and
 every tool returns `text`, `data` and `images`, so compiled controllers read data, not Spanish text.
 
 ## Consequences

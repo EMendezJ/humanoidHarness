@@ -36,7 +36,8 @@ in `docs/adr/`.
   checks, collision checks, operator switch, stop and audit as `pick`, and `robot_mcp.py` and `agent.py` list it
   from the catalog.
 - A tool returns text, data and images. Put every fact that a controller needs in data. When a tool refuses,
-  raise `MotionError` with a reason code from `motion.REASONS`. Code reads the reason, never the Spanish text.
+  raise `MotionError` with a reason code from `motion.REASONS`. The service returns it as error code `refused`
+  with that `reason`. Code reads the reason, never the Spanish text.
 - Safety limits (`WORKSPACE`, `SPEED_CAP`, `HAND_CLEARANCE`, the operator switch) change only with a human's
   explicit decision. Propose the change and wait.
 - Agents run `--backend sim` or `--backend fake`. `--backend real` runs only when a human operator starts it in

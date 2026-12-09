@@ -57,7 +57,7 @@ HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED}
 
 class ToolError(Exception):
     """Error shape every client sees. retry: the agent can try again with other arguments. reason: with
-    code "skill", what refused the call (motion.REASONS), so a controller reacts without reading the
+    code "refused", what refused the call (motion.REASONS), so a controller reacts without reading the
     message."""
     def __init__(self, code, message, retry=False, reason=None):
         super().__init__(message)
@@ -402,7 +402,7 @@ class ToolHost:
         except ToolError:
             raise
         except MotionError as e:
-            raise ToolError("skill", str(e), retry=True, reason=e.reason)
+            raise ToolError("refused", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
             raise ToolError("internal", f"falla interna del robot: {e}")
@@ -430,7 +430,7 @@ class ToolHost:
         except OperatorRejected as e:
             raise ToolError("rejected", str(e))
         except MotionError as e:
-            raise ToolError("skill", str(e), retry=True, reason=e.reason)
+            raise ToolError("refused", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
             self.freeze()

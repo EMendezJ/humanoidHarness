@@ -10,7 +10,7 @@ Terms as this project uses them. Use these words in code, issues and docs.
 - Tool result: what every tool returns. `text` is Spanish for agents, `data` holds the same facts as JSON values
   for controllers and tests, and `images` holds the camera images.
 - Reason code: why a tool refused, such as `hand_clearance` or `unreachable`. It is `MotionError.reason`, and the
-  `reason` of a `skill` error. The list is `motion.REASONS`.
+  `reason` of a `refused` error. The list is `motion.REASONS`.
 - Skill: a task step that works on its own, such as "open the lid". Verified when it succeeded in 2 unattended
   runs. Not the same as the motion primitives.
 - Motion primitives: `motion.py`, class `Motion`. The perception, planning and execution behind the tools:
