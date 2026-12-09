@@ -11,7 +11,7 @@ click with the image.
 
 Each object ends as:
   OK    inside the tray
-  FAIL  a check caught the problem (SkillError, or the lift check opened the hand)
+  FAIL  a check caught the problem (MotionError, or the lift check opened the hand)
   MISS  no check caught it and the object is not in the tray: the robot thought it worked
 
     MUJOCO_GL=egl python selftest_errors.py --depth-shift 31 --seeds 2
@@ -24,7 +24,7 @@ import pinocchio as pin
 
 from kinematics import G1Kinematics, project
 from robot_sim import SimRobot, SCENES, TRAY_XY, TRAY_HALF
-from skills import Skills, SkillError
+from motion import Motion, MotionError
 
 SPOTS = [(-0.025, -0.045), (0.022, 0.03)]     # a free spot in the tray per object, as in selftest_sim
 
@@ -76,8 +76,8 @@ def run(seed, scene, depth_shift=0, tcp_error=None, cam_error=None, grasp="arrib
     kin = G1Kinematics()
     robot = SimRobot(kin, seed=seed, scene=scene, cam_error=cam_error)
     inject(robot, depth_shift, tcp_error)
-    sk = Skills(robot, kin, max_qd=0.5, log=lambda s: None)
-    sk.home()
+    motion = Motion(robot, kin, max_qd=0.5, log=lambda s: None)
+    motion.home()
     tray_px = click(robot, "tray")
     tray_nominal = project(kin.pelvis_to_cam(np.array([TRAY_XY[0], TRAY_XY[1], 0.0])), robot.K)
     results = []
@@ -90,15 +90,15 @@ def run(seed, scene, depth_shift=0, tcp_error=None, cam_error=None, grasp="arrib
         spot = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), robot.K)
         tu, tv = np.round(np.array(tray_px) + spot - tray_nominal).astype(int)
         try:
-            sk.pick(px[0], px[1], "auto", name, grasp)
-            sk.place(int(tu), int(tv), "auto")
+            motion.pick(px[0], px[1], "auto", name, grasp)
+            motion.place(int(tu), int(tv), "auto")
             robot.sleep(1.0)
             q = robot.object_positions()[name]
             inside = abs(q[0] - TRAY_XY[0]) < TRAY_HALF[0] and abs(q[1] - TRAY_XY[1]) < TRAY_HALF[1]
             results.append((name, "OK" if inside else "MISS", f"final {np.round(q, 3).tolist()}"))
-        except SkillError as e:
+        except MotionError as e:
             results.append((name, "FAIL", str(e)[:100]))
-            sk.home()
+            motion.home()
     robot.close()
     return results
 

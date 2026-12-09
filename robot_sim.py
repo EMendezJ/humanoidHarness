@@ -160,7 +160,7 @@ class SimRobot:
         # session), so they never sit on top of the objects.
         self.arm_target = np.zeros(14)
         if start_ready:
-            from skills import READY_TCP
+            from motion import READY_TCP
             for side, sl in (("left", slice(0, 7)), ("right", slice(7, 14))):
                 q, err, _ = kin.ik(side, pin.SE3(np.eye(3), np.array(READY_TCP[side])), [np.zeros(7)])
                 self.arm_target[sl] = q

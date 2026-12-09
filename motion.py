@@ -1,7 +1,8 @@
-"""Deterministic skills behind Fable's tools: pixel -> 3D -> grasp plan -> joint trajectory.
+"""Motion primitives behind the robot service's tools: pixel -> 3D -> grasp plan -> joint trajectory.
 
-Fable chooses WHAT to grab and WHERE (a pixel in the head-camera image). Everything physical is
-decided here, and every plan is fully solved (all IK waypoints) before the arm moves.
+The agent chooses WHAT to grab and WHERE (a pixel in the head-camera image). Everything physical is
+decided here, and every plan is fully solved (all IK waypoints) before the arm moves. Not to be confused
+with a skill (GLOSSARY.md): a verified task step, which calls these primitives through the tools.
 """
 import time
 import numpy as np
@@ -37,7 +38,7 @@ READY_TCP = {"left": (0.14, 0.22, 0.22), "right": (0.14, -0.22, 0.22)}  # hands 
 CTRL_HZ = 50.0
 
 
-# Reason codes of SkillError: what refused a motion or a measurement. Code (controllers, tests, the
+# Reason codes of MotionError: what refused a motion or a measurement. Code (controllers, tests, the
 # planner) reads the reason; the Spanish message is for people and agents.
 COLLISION_REASONS = (
     "self_collision",       # the arm would hit the robot's own body
@@ -60,12 +61,12 @@ REASONS = COLLISION_REASONS + (
 )
 
 
-class SkillError(Exception):
+class MotionError(Exception):
     """A motion or measurement was refused. reason: one of REASONS."""
 
     def __init__(self, reason, message):
         if reason not in REASONS:
-            raise ValueError(f"unknown SkillError reason {reason!r}")
+            raise ValueError(f"unknown MotionError reason {reason!r}")
         super().__init__(message)
         self.reason = reason
 
@@ -75,8 +76,8 @@ class OperatorRejected(Exception):
 
 
 class Stopped(Exception):
-    """A stop request froze the arms in the middle of a motion. Not a SkillError, so no planner loop
-    that tries alternatives on a SkillError can swallow it."""
+    """A stop request froze the arms in the middle of a motion. Not a MotionError, so no planner loop
+    that tries alternatives on a MotionError can swallow it."""
 
 
 class HeightMap:
@@ -139,7 +140,7 @@ def annotate(rgb, marks=()):
     return img
 
 
-class Skills:
+class Motion:
     def __init__(self, robot, kin, table_z=None, max_qd=0.5, confirm=None, log=print, arms=("left", "right"),
                  segmenter=None, stop=None):
         """stop: threading.Event. When it is set, the motion in progress freezes and raises Stopped."""
@@ -163,7 +164,7 @@ class Skills:
         for side, p in READY_TCP.items():
             q, err, _ = kin.ik(side, pin.SE3(np.eye(3), np.array(p)), [np.zeros(7)])
             if err > 0.02:
-                raise SkillError("ready_unreachable", f"ready pose unreachable for {side} ({err:.3f} m)")
+                raise MotionError("ready_unreachable", f"ready pose unreachable for {side} ({err:.3f} m)")
             self.ready_q[side] = q
         self.seed_bank = {side: self._build_seed_bank(side) for side in ("left", "right")}
 
@@ -213,7 +214,7 @@ class Skills:
     def locate(self, u, v, depth, K):
         """Surface point under pixel (u, v), the support surface around it, and the object top."""
         if not (0 <= u < depth.shape[1] and 0 <= v < depth.shape[0]):
-            raise SkillError("pixel_outside", f"pixel ({u}, {v}) is outside the {depth.shape[1]}x{depth.shape[0]} image")
+            raise MotionError("pixel_outside", f"pixel ({u}, {v}) is outside the {depth.shape[1]}x{depth.shape[0]} image")
         core = self._points(depth, K, u, v, 0, 4)
         if len(core):
             p = self.kin.cam_to_pelvis(deproject(u, v, self._median_depth(depth, u, v), K))
@@ -230,7 +231,7 @@ class Skills:
             top = max(np.percentile(near[:, 2], 95), p[2]) if len(near) else p[2]
             return p, support, top, "depth"
         if self.table_z is None:
-            raise SkillError("no_depth", "no depth at that pixel and no --table-z fallback configured")
+            raise MotionError("no_depth", "no depth at that pixel and no --table-z fallback configured")
         # No depth: intersect the pixel ray with the table plane.
         ray = self.kin.T_cam.rotation @ deproject(u, v, 1.0, K)
         o = self.kin.T_cam.translation
@@ -343,13 +344,13 @@ class Skills:
         prev = self.kin.fk(side, q_start).translation
         for p in cart_points:
             if not self._in_workspace(p):
-                raise SkillError("workspace", f"target {np.round(p, 3).tolist()} is outside the safety box")
+                raise MotionError("workspace", f"target {np.round(p, 3).tolist()} is outside the safety box")
             n = max(1, int(np.ceil(np.linalg.norm(p - prev) / STEP)))
             for s in np.linspace(1.0 / n, 1.0, n):
                 pt = prev + s * (p - prev)
                 q, err, _ = self.kin.ik(side, pin.SE3(R, pt), self._seeds(side, q, pt))
                 if err > POS_TOL:
-                    raise SkillError("unreachable", f"{side} hand cannot reach {np.round(pt, 3).tolist()} (IK error {err*100:.1f} cm)")
+                    raise MotionError("unreachable", f"{side} hand cannot reach {np.round(pt, 3).tolist()} (IK error {err*100:.1f} cm)")
                 qs.append(q)
             prev = p
         return qs
@@ -380,12 +381,12 @@ class Skills:
                     hits = self.collision.check(q14, tolerate)
                     if hits:
                         a, b, d = hits[0]
-                        raise SkillError("self_collision", f"el brazo {side} chocaría consigo mismo ({a} contra {b}, {-d*100:.1f} cm)")
+                        raise MotionError("self_collision", f"el brazo {side} chocaría consigo mismo ({a} contra {b}, {-d*100:.1f} cm)")
                     if scene is None:
                         continue
                     gap, at = scene["hand"].margin(self._hand_points(side, q14[sl]))
                     if gap < HAND_CLEARANCE:
-                        raise SkillError("hand_clearance", f"la mano {side} tocaría la mesa u otro objeto en "
+                        raise MotionError("hand_clearance", f"la mano {side} tocaría la mesa u otro objeto en "
                                          f"x={at[0]:.2f} y={at[1]:+.2f} (margen {gap*100:+.1f} cm)")
                     if carry:
                         tcp = self.kin.fk(side, q14[sl]).translation
@@ -393,7 +394,7 @@ class Skills:
                                              + [[[tcp[0], tcp[1], tcp[2] - below]]])
                         gap, at = scene["obj"].margin(obj)
                         if gap < HAND_CLEARANCE:
-                            raise SkillError("carried_clearance", f"el objeto en la mano {side} chocaría con algo en "
+                            raise MotionError("carried_clearance", f"el objeto en la mano {side} chocaría con algo en "
                                              f"x={at[0]:.2f} y={at[1]:+.2f} (margen {gap*100:+.1f} cm)")
 
     def _grasp_rotation(self, side, pitch, yaw, grasp="arriba"):
@@ -408,7 +409,7 @@ class Skills:
         try:
             self._check(side, q14, [[q_goal]], scene, carry, below)
             return [q_goal]
-        except SkillError:
+        except MotionError:
             via = [self.ready_q[side], q_goal]
             self._check(side, q14, [via], scene, carry, below)
             return via
@@ -431,7 +432,7 @@ class Skills:
             try:
                 self._check(side, q14, [path], scene)
                 return [path]
-            except SkillError as e:
+            except MotionError as e:
                 errors.append(e)
         raise errors[0]
 
@@ -457,7 +458,7 @@ class Skills:
                     p = np.asarray(p, float)
                     qn, err, _ = self.kin.ik(side, pin.SE3(R, p), self._seeds(side, q, p))
                     if err > POS_TOL or not self._in_workspace(p):
-                        raise SkillError("unreachable" if self._in_workspace(p) else "workspace",
+                        raise MotionError("unreachable" if self._in_workspace(p) else "workspace",
                                          f"la mano {side} no alcanza {np.round(p, 3).tolist()} "
                                          f"(le faltan {err*100:.1f} cm)")
                     q14 = q14_now.copy()
@@ -479,7 +480,7 @@ class Skills:
                 if end_ready:
                     segs.append(self._safe_free(side, q14, self.ready_q[side], scene, False, 0.0))
                 return segs, (pitch, yaw)
-            except SkillError as e:
+            except MotionError as e:
                 errors.append(e)
         # Report the most specific failure: collisions beat reach errors.
         errors.sort(key=lambda e: 0 if e.reason in COLLISION_REASONS else 1)
@@ -534,7 +535,7 @@ class Skills:
     def _pick_side(self, hand, p):
         if hand in ("left", "right"):
             if hand not in self.arms:
-                raise SkillError("hand_locked", f"la mano {hand} está bloqueada en esta sesión; usa la mano {self.arms[0]}")
+                raise MotionError("hand_locked", f"la mano {hand} está bloqueada en esta sesión; usa la mano {self.arms[0]}")
             return hand
         if len(self.arms) == 1:
             return self.arms[0]
@@ -577,12 +578,12 @@ class Skills:
     def pick(self, u, v, hand="auto", name="objeto", grasp="arriba"):
         mode = grasp
         if mode not in GRASPS:
-            raise SkillError("unknown_grasp", f"agarre '{mode}' desconocido; usa uno de {list(GRASPS)}")
+            raise MotionError("unknown_grasp", f"agarre '{mode}' desconocido; usa uno de {list(GRASPS)}")
         rgb, depth, K = self._frame()
         p, support, top, src = self.locate(u, v, depth, K)
         side = self._pick_side(hand, p)
         if self.held[side]:
-            raise SkillError("hand_full", f"la mano {side} ya sostiene '{self.held[side]['name']}'")
+            raise MotionError("hand_full", f"la mano {side} ya sostiene '{self.held[side]['name']}'")
         mask, obj = self._segment(rgb, depth, K, u, v, support)
         if obj is not None:
             # SAM2: centre, radius and top from every visible point of the object (HomeBody-style).
@@ -609,13 +610,13 @@ class Skills:
                                              ("line", grasp + [0, 0, extra])],
                                       scene=scene, carry=[False, False, True], below=gz - support, grasp=mode)
                     break
-                except SkillError as e:
+                except MotionError as e:
                     first_err = first_err or e
             if plan:
                 break
         if plan is None:
             if mode == "lado" and first_err.reason == "hand_clearance" and h_obj < 0.08:
-                raise SkillError("too_low_for_side", f"{first_err}: el objeto (~{h_obj*100:.0f} cm de alto) es muy bajo para el "
+                raise MotionError("too_low_for_side", f"{first_err}: el objeto (~{h_obj*100:.0f} cm de alto) es muy bajo para el "
                                  f"agarre de lado (~8 cm o más); prueba agarre='arriba'")
             raise first_err
         segs, (pitch, yaw) = plan
@@ -645,7 +646,7 @@ class Skills:
                 if obj2 is not None:
                     shift = np.linalg.norm(obj2["center"] - c[:2])
                     if shift > 0.04:
-                        raise SkillError("object_moved", f"el objeto se movió {shift*100:.0f} cm desde que lo vi; vuelve a mirar "
+                        raise MotionError("object_moved", f"el objeto se movió {shift*100:.0f} cm desde que lo vi; vuelve a mirar "
                                          f"(la mano quedó arriba del lugar original)")
                     if shift > 0.005:
                         g2 = np.array([obj2["center"][0], obj2["center"][1], gz])
@@ -656,9 +657,9 @@ class Skills:
                                                   orientations=[(pitch, yaw)], grasp=mode)
                             segs, grasp, corrected = segs[:1] + segs2, g2, float(shift)
                             note_fix = f" Corregí el objetivo {shift*100:.1f} cm al volver a verlo desde arriba."
-                        except SkillError as e:
+                        except MotionError as e:
                             if shift > 0.02:
-                                raise SkillError("object_moved", f"el objeto está {shift*100:.0f} cm de donde lo vi y no puedo "
+                                raise MotionError("object_moved", f"el objeto está {shift*100:.0f} cm de donde lo vi y no puedo "
                                                  f"corregir el agarre ({e}); la mano quedó arriba")
                             note_fix = (f" Lo vi {shift*100:.1f} cm movido pero no pude corregir ({e}); "
                                         f"seguí con el plan original.")
@@ -703,10 +704,10 @@ class Skills:
 
     def place(self, u, v, hand="auto"):
         if hand != "auto" and hand not in self.arms:
-            raise SkillError("hand_locked", f"la mano {hand} está bloqueada en esta sesión")
+            raise MotionError("hand_locked", f"la mano {hand} está bloqueada en esta sesión")
         sides = [s for s in self.arms if self.held[s]] if hand == "auto" else [hand]
         if not sides or not self.held[sides[0]]:
-            raise SkillError("hand_empty", "ninguna mano tiene un objeto que soltar" if hand == "auto"
+            raise MotionError("hand_empty", "ninguna mano tiene un objeto que soltar" if hand == "auto"
                              else f"la mano {hand} no sostiene nada")
         side = sides[0]
         rgb, depth, K = self._frame()
@@ -726,7 +727,7 @@ class Skills:
                                       scene=scene, carry=[True, True, False], below=below, end_ready=True,
                                       grasp=self.held[side].get("grasp", "arriba"))
                     break
-                except SkillError as e:
+                except MotionError as e:
                     first_err = first_err or e
             if plan:
                 break
@@ -772,7 +773,7 @@ class Skills:
         d = np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])
         ring = pts[(d > r_in) & (d < r_out)]
         if len(ring) < 20:
-            raise SkillError("no_depth", f"la cámara no ve la superficie alrededor de x={xy[0]:.2f} y={xy[1]:+.2f}")
+            raise MotionError("no_depth", f"la cámara no ve la superficie alrededor de x={xy[0]:.2f} y={xy[1]:+.2f}")
         return float(np.median(ring[:, 2]))
 
     def joint_state(self):
@@ -793,7 +794,7 @@ class Skills:
         _, depth, _ = self._frame()
         valid = depth > 0.1
         if not valid.any():
-            raise SkillError("no_depth", "la imagen de profundidad está vacía")
+            raise MotionError("no_depth", "la imagen de profundidad está vacía")
         lo, hi = np.percentile(depth[valid], [1, 99])
         norm = np.clip((depth - lo) / max(hi - lo, 1e-3), 0, 1)
         img = cv2.applyColorMap(((1 - norm) * 255).astype(np.uint8), cv2.COLORMAP_JET)[:, :, ::-1].copy()
@@ -809,7 +810,7 @@ class Skills:
         as pick does; the table under it still counts."""
         p = np.asarray(p, float)
         if not self._in_workspace(p):
-            raise SkillError("workspace", f"el punto {np.round(p, 3).tolist()} está fuera de la caja de seguridad {WORKSPACE}")
+            raise MotionError("workspace", f"el punto {np.round(p, 3).tolist()} está fuera de la caja de seguridad {WORKSPACE}")
         rgb, depth, K = self._frame()
         if clear_radius > 0 and depth is not None:
             support = self._support_near(depth, K, p, clear_radius + 0.02, clear_radius + 0.08)
@@ -818,7 +819,7 @@ class Skills:
             scene = self._scene(depth, K)
         held = self.held[side]
         if held and held.get("grasp") and held["grasp"] != grasp:
-            raise SkillError("grasp_mismatch", f"la mano {side} sostiene '{held['name']}' con agarre {held['grasp']}; "
+            raise MotionError("grasp_mismatch", f"la mano {side} sostiene '{held['name']}' con agarre {held['grasp']}; "
                              f"usa ese agarre para no girar el objeto")
         segs, _ = self._plan(side, [(mode, p)], scene=scene, carry=[bool(held)],
                              below=held["below"] if held else 0.0, orientations=[(pitch, yaw)], grasp=grasp)
@@ -871,7 +872,7 @@ class Skills:
                 try:
                     support = self._support_near(depth, K, tcp, 0.08, 0.14)
                     below = max(0.03, tcp[2] - support)
-                except SkillError:
+                except MotionError:
                     below = 0.08
                 self.held[side] = dict(name=name, below=below, grasp=self.last_grasp[side])
                 msg += f" Marqué la mano {side} como sosteniendo '{name}' (cuelga ~{below*100:.0f} cm bajo el punto de la herramienta)."

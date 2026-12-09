@@ -9,10 +9,13 @@ Terms as this project uses them. Use these words in code, issues and docs.
   declared once, in `tool_catalog()` in `robot_service.py`.
 - Tool result: what every tool returns. `text` is Spanish for agents, `data` holds the same facts as JSON values
   for controllers and tests, and `images` holds the camera images.
-- Reason code: why a tool refused, such as `hand_clearance` or `unreachable`. It is `SkillError.reason`, and the
-  `reason` of a `skill` error. The list is `skills.REASONS`.
+- Reason code: why a tool refused, such as `hand_clearance` or `unreachable`. It is `MotionError.reason`, and the
+  `reason` of a `skill` error. The list is `motion.REASONS`.
 - Skill: a task step that works on its own, such as "open the lid". Verified when it succeeded in 2 unattended
-  runs. Not the same as `skills.py`, which holds the motion primitives behind the tools.
+  runs. Not the same as the motion primitives.
+- Motion primitives: `motion.py`, class `Motion`. The perception, planning and execution behind the tools:
+  pixel to 3D point, grasp plan, collision checks, joint trajectory. A tool runs one of them. A refusal is a
+  `MotionError` with a reason code.
 - Controller: `code/<task>/controller.py`, a compiled skill. Plain Python that calls only service tools, with
   no AI.
 - Agent: the model that chooses tools: Fable in `agent.py`, or an MCP agent such as Claude Code or FreeHand.
@@ -27,4 +30,4 @@ Terms as this project uses them. Use these words in code, issues and docs.
 - Grasp: hand orientation family. `arriba` (palm down, over the object) or `lado` (palm to the side, around it).
 - Crane, debug mode: the robot hangs and this code commands all joints over `rt/lowcmd`; it cannot balance.
 - Motion mode: `rt/arm_sdk`, this code commands the arms only and Unitree's controller balances.
-- Workspace box: `skills.WORKSPACE`, the TCP region a motion may reach.
+- Workspace box: `motion.WORKSPACE`, the TCP region a motion may reach.

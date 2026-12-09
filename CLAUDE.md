@@ -32,11 +32,11 @@ in `docs/adr/`.
 ## Rules
 
 - A new robot ability is a new service tool: declare it once in `tool_catalog()` in `robot_service.py`, with its
-  description, argument schema and handler, built on `Skills` in `skills.py`. It then gets the same argument
+  description, argument schema and handler, built on `Motion` in `motion.py`. It then gets the same argument
   checks, collision checks, operator switch, stop and audit as `pick`, and `robot_mcp.py` and `agent.py` list it
   from the catalog.
 - A tool returns text, data and images. Put every fact that a controller needs in data. When a tool refuses,
-  raise `SkillError` with a reason code from `skills.REASONS`. Code reads the reason, never the Spanish text.
+  raise `MotionError` with a reason code from `motion.REASONS`. Code reads the reason, never the Spanish text.
 - Safety limits (`WORKSPACE`, `SPEED_CAP`, `HAND_CLEARANCE`, the operator switch) change only with a human's
   explicit decision. Propose the change and wait.
 - Agents run `--backend sim` or `--backend fake`. `--backend real` runs only when a human operator starts it in
@@ -55,7 +55,7 @@ source /opt/ros/humble/setup.bash; source /opt/humanoid/venv/bin/activate
 cd /vanttec/humanoide/humanoidHarness; export MUJOCO_GL=egl
 ```
 
-A change to `skills.py`, `robot_service.py` or `robot_sim.py` is done when these pass:
+A change to `motion.py`, `robot_service.py` or `robot_sim.py` is done when these pass:
 
 ```bash
 python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12

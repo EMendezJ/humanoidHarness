@@ -1,6 +1,6 @@
 """Claude Fable 5.2 drives the G1 + BrainCo Revo2 for table-top pick-and-place.
 
-Fable sees the head camera and calls tools with pixel coordinates; skills.py turns those into
+Fable sees the head camera and calls tools with pixel coordinates; motion.py turns those into
 solved, speed-limited arm motions. Each physical action waits for the operator's Enter on the real
 robot (--auto skips that).
 

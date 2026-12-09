@@ -57,7 +57,7 @@ def main():
     if seen:
         raise SystemExit(f"ya hay otro proceso publicando rt/lowstate en el dominio {a.domain} "
                          f"(¿otro fake_g1.py?): detenlo antes de arrancar este")
-    # Arms down like the real robot at start-up: RealRobot holds that pose until the skills move it.
+    # Arms down like the real robot at start-up: RealRobot holds that pose until the motion primitives move it.
     sim = SimRobot(G1Kinematics(), realtime=True, viewer=a.viewer, scene=a.scene, start_ready=False)
 
     # DDS callbacks run on their own threads: they only store the latest command, the loop applies it.

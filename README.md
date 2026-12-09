@@ -37,7 +37,7 @@ Dentro de `pick`, siguiendo a HomeBody (Stanford TML):
 | `robot_service.py` | servicio del robot: el único proceso que manda al robot; revisa argumentos, interruptor del operador, stop y registro de auditoría |
 | `service_client.py` | cliente del servicio, con la misma `call()` que usa `agent.py` |
 | `robot_mcp.py` | servidor MCP (stdio) que da las herramientas del servicio a Claude Code u otro agente MCP |
-| `skills.py` | percepción (píxel→3D, máscara SAM2, superficie de apoyo), planes de agarre (arriba/lado) y soltar, ejecución |
+| `motion.py` | percepción (píxel→3D, máscara SAM2, superficie de apoyo), planes de agarre (arriba/lado) y soltar, ejecución |
 | `segment.py` | servidor SAM2 2.1 tiny por ZMQ (GPU en la laptop, CPU en la Jetson) y su cliente |
 | `kinematics.py` | IK por brazo (codo hacia afuera), pose de la cámara (`d435_joint` del URDF), TCP de la mano, gravedad |
 | `hand_model.py` | BrainCo Revo2 de 5 dedos desde sus URDF/mallas: montaje en la muñeca, 6 comandos → 11 articulaciones, centro del agarre, puntos de su superficie |
@@ -128,14 +128,14 @@ que esperan tu Enter. No prueba las ganancias ni la física del agarre.
 `robot_service.py` es el único proceso que manda comandos al robot. Un agente le pide herramientas por ZMQ y
 nunca toca el robot. El servicio revisa los argumentos de cada llamada y guarda cada llamada en
 `runs/<fecha>_service_<backend>/audit.jsonl`. Los límites viven en el servicio, así que ningún agente los cambia:
-los brazos que se mueven, la velocidad con un tope por backend y la caja de trabajo de `skills.py`.
+los brazos que se mueven, la velocidad con un tope por backend y la caja de trabajo de `motion.py`.
 
 El operador arma el robot con un archivo. Un movimiento solo corre si existe `<operator-dir>/armed`. Si borras el
 archivo a medio movimiento, los brazos se quedan quietos. Ctrl+C en la terminal del servicio también los detiene.
 Con `--backend real`, `--operator-dir` es obligatorio. Los errores tienen la misma forma para todos los clientes:
 `code` (`skill`, `rejected`, `stopped`, `disarmed`, `bad_request`, `internal`), `message`, `retry` y `reason`.
 Con `skill`, `reason` dice qué rechazó la llamada, por ejemplo `hand_clearance` o `unreachable` (lista en
-`skills.REASONS`). Una respuesta correcta trae `text` para el agente, `data` con los mismos datos en JSON para
+`motion.REASONS`). Una respuesta correcta trae `text` para el agente, `data` con los mismos datos en JSON para
 controladores y pruebas, e `images`. Cada herramienta se declara una sola vez, en `tool_catalog()` de
 `robot_service.py`.
 
@@ -321,7 +321,7 @@ sigue sin SAM2. `--seg-host` elige otro servidor.
 puede usar la mano izquierda.
 
 - Velocidad articular por defecto de 0.4 rad/s (`--speed`). El hilo que publica limita además a 1.0 rad/s.
-- Caja de seguridad para el TCP en `skills.WORKSPACE`.
+- Caja de seguridad para el TCP en `motion.WORKSPACE`.
 - **Ctrl+C durante un movimiento** deja los brazos quietos donde están y le avisa a Fable, sin salir del
   programa. Otro Ctrl+C en el prompt sí sale. Al salir se deja de publicar `rt/lowcmd`: deja el robot en
   `home` y ten el control a la mano.

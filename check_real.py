@@ -21,7 +21,7 @@ import cv2
 import pinocchio as pin
 
 from kinematics import G1Kinematics, project
-from skills import Skills, SkillError, HeightMap, HAND_OPEN, HAND_CLOSE, annotate
+from motion import Motion, MotionError, HeightMap, HAND_OPEN, HAND_CLOSE, annotate
 import aruco
 import calib
 
@@ -49,14 +49,14 @@ def check_cam(a, kin):
         save("cam.png", annotate(rgb))
         return
 
-    sk = Skills.__new__(Skills)      # only locate() is used: no robot, no motion
-    sk.kin, sk.table_z = kin, None
+    motion = Motion.__new__(Motion)      # only locate() is used: no robot, no motion
+    motion.kin, motion.table_z = kin, None
     valid = (depth > 0.1).mean()
     print(f"depth válido en {valid*100:.0f}% de la imagen")
     marks = []
     for u, v in ((320, 300), (200, 360), (440, 360), (320, 420)):
         try:
-            p, support, top, _ = sk.locate(u, v, depth, K)
+            p, support, top, _ = motion.locate(u, v, depth, K)
             print(f"  pixel ({u},{v}) -> x={p[0]:.3f} y={p[1]:+.3f} z={p[2]:+.3f} m (pelvis)   apoyo {support:+.3f}")
             marks.append((u, v, f"z={p[2]:+.3f}"))
         except Exception as e:
@@ -250,7 +250,7 @@ def check_hand(a, kin):
 
 def check_arm(a, kin):
     robot = make_robot(a)
-    sk = Skills(robot, kin, max_qd=a.speed, log=print, arms=(a.side,))
+    motion = Motion(robot, kin, max_qd=a.speed, log=print, arms=(a.side,))
     side = a.side
     sl = slice(0, 7) if side == "left" else slice(7, 14)
     q = robot.arm_q()
@@ -260,15 +260,15 @@ def check_arm(a, kin):
     if not go(f"Llevar el brazo {side} a la pose de espera a {a.speed} rad/s?"):
         return
     try:
-        up = sk.route(side, sk.ready_q[side])
-    except SkillError as e:
+        up = motion.route(side, motion.ready_q[side])
+    except MotionError as e:
         print(f"\nNo me muevo: {e}")
         return
     try:
-        sk._play(side, up)
+        motion._play(side, up)
         try:
-            hover_over_marker(a, kin, robot, sk, side, sl)
-        except SkillError as e:
+            hover_over_marker(a, kin, robot, motion, side, sl)
+        except MotionError as e:
             print(f"\nPlan rechazado, el brazo no se movió: {e}")
     finally:
         # When this program exits nothing commands the arm any more: lower it in a controlled way to
@@ -276,9 +276,9 @@ def check_arm(a, kin):
         if go("Fin. Aleja la mesa del robot y presiona Enter para bajar el brazo a como estaba al inicio\n"
               "(q = dejarlo donde está)"):
             try:
-                sk._play(side, sk.route(side, sk.ready_q[side]))
-                sk._play(side, sk.route(side, q_start))
-            except SkillError as e:
+                motion._play(side, motion.route(side, motion.ready_q[side]))
+                motion._play(side, motion.route(side, q_start))
+            except MotionError as e:
                 print(f"No bajo el brazo automáticamente: {e}")
 
 
@@ -319,7 +319,7 @@ def check_calib(a, kin):
         print("hace falta --aruco <id del marcador de la mano> y --marker-size <lado del cuadro negro en m>")
         return
     robot = make_robot(a)
-    sk = Skills(robot, kin, max_qd=a.speed, log=print, arms=(a.side,))
+    motion = Motion(robot, kin, max_qd=a.speed, log=print, arms=(a.side,))
     side, sl = a.side, (slice(0, 7) if a.side == "left" else slice(7, 14))
     q_start = robot.arm_q()[sl].copy()
     poses = calib_poses(kin, side)
@@ -328,20 +328,20 @@ def check_calib(a, kin):
         return
     wrists, measured = [], []
     try:
-        sk._play(side, sk.route(side, sk.ready_q[side]))
+        motion._play(side, motion.route(side, motion.ready_q[side]))
         for k, T in enumerate(poses):
             q14 = robot.arm_cmd()
-            q, err, rot = kin.ik(side, T, sk._seeds(side, q14[sl], T.translation))
+            q, err, rot = kin.ik(side, T, motion._seeds(side, q14[sl], T.translation))
             if err > 0.01 or rot > np.radians(15):
                 continue
             # Free space in front of the robot (table moved away): self-collision only. The depth map is
             # not used here because, before calibrating, the arm's own points may land off its model.
             try:
-                group = sk._safe_free(side, q14, q, None, False, 0.0)
-            except SkillError as e:
+                group = motion._safe_free(side, q14, q, None, False, 0.0)
+            except MotionError as e:
                 print(f"  pose {k}: la salto ({e})")
                 continue
-            sk._play(side, [group])
+            motion._play(side, [group])
             robot.sleep(0.8)
             views = []
             for _ in range(3):
@@ -360,13 +360,13 @@ def check_calib(a, kin):
             wrists.append(Tw)
             measured.append(mid_view)
             print(f"  pose {k}: marcador a {np.linalg.norm(mid_view.translation):.2f} m de la cámara ({len(wrists)} medidas)")
-        sk._play(side, [[sk.ready_q[side]]])
+        motion._play(side, [[motion.ready_q[side]]])
     finally:
         if go("Fin del recorrido. Presiona Enter para bajar el brazo a como estaba al inicio (q = dejarlo)"):
             try:
-                sk._play(side, sk.route(side, sk.ready_q[side]))
-                sk._play(side, sk.route(side, q_start))
-            except SkillError as e:
+                motion._play(side, motion.route(side, motion.ready_q[side]))
+                motion._play(side, motion.route(side, q_start))
+            except MotionError as e:
                 print(f"No bajo el brazo automáticamente: {e}")
     if len(wrists) < 5:
         print(f"Solo {len(wrists)} medidas: hacen falta al menos 5. Revisa que el marcador se vea en las poses.")
@@ -388,7 +388,7 @@ def kin_tcp(side):
     return TCP_OFFSET[side]
 
 
-def hover_over_marker(a, kin, robot, sk, side, sl):
+def hover_over_marker(a, kin, robot, motion, side, sl):
     sign = 1 if side == "left" else -1
     if not go(f"Brazo arriba. Ahora acerca la mesa al robot y pon el marcador plano con su centro ~33 cm al frente\n"
               f"del pelvis y ~{12 * sign:+d} cm a los lados (izquierda = +), sin nada a su lado exterior. ¿Listo?"):
@@ -417,18 +417,18 @@ def hover_over_marker(a, kin, robot, sk, side, sl):
         else:
             hover = np.array([0.33, 0.12 * sign, table_z + a.hover])
         # Obstacles from the depth image (table, anything on it); flat table only if there is no depth.
-        scene = sk._scene(depth, K) if depth is not None else dict(hand=HeightMap(flat=table_z), obj=HeightMap(flat=table_z))
+        scene = motion._scene(depth, K) if depth is not None else dict(hand=HeightMap(flat=table_z), obj=HeightMap(flat=table_z))
         try:
-            segs, (pitch, yaw) = sk._plan(side, [("free", hover)], scene=scene)
+            segs, (pitch, yaw) = motion._plan(side, [("free", hover)], scene=scene)
             break
-        except SkillError as e:
+        except MotionError as e:
             if not go(f"Plan rechazado, el brazo no se movió: {e}\nAcomoda el marcador o lo que estorbe y presiona "
                       f"Enter para volver a intentar"):
                 return
     if not go(f"Llevar el centro del agarre a {a.hover*100:.0f} cm sobre la mesa en {hover.round(3).tolist()} "
               f"(dedos {pitch}°, giro {yaw}°)?"):
         return
-    sk._play(side, segs)
+    motion._play(side, segs)
     rgb, _, K = robot.rgbd()
     T = kin.fk(side, robot.arm_q()[sl])
     u, v = project(kin.pelvis_to_cam(T.translation), K)
@@ -437,7 +437,7 @@ def hover_over_marker(a, kin, robot, sk, side, sl):
           "a la palma, a media palma (adelante/atrás y hacia los lados).")
     save("tcp_overlay.png", annotate(rgb, [(u, v, "TCP")]))
     go("Cuando termines de medir, Enter para regresar a la pose de espera")
-    sk._play(side, [[sk.ready_q[side]]])
+    motion._play(side, [[motion.ready_q[side]]])
 
 
 def main():

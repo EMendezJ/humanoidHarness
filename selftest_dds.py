@@ -21,7 +21,7 @@ os.environ["HH_DOMAIN"] = "1"          # fake_g1's domain: this test must never 
 from kinematics import G1Kinematics, project
 from robot_real import RealRobot
 from robot_sim import SCENES, TRAY_XY, TRAY_HALF
-from skills import Skills, SkillError
+from motion import Motion, MotionError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -50,8 +50,8 @@ def run(a):
                 raise RuntimeError("fake_g1.py no respondió en 60 s")
     robot = RealRobot("lo", "127.0.0.1", a.cam_port, hands=True)
     kin = G1Kinematics()
-    sk = Skills(robot, kin, max_qd=a.speed)
-    sk.home()
+    motion = Motion(robot, kin, max_qd=a.speed)
+    motion.home()
     _, _, K = robot.rgbd()
     spots = [(-0.025, -0.045), (0.022, 0.03)]       # a free spot in the tray per object, as in selftest_sim
     results = []
@@ -59,16 +59,16 @@ def run(a):
         u, v = project(kin.pelvis_to_cam(p), K)
         tu, tv = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), K)
         try:
-            msg, _, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, a.grasp)
+            msg, _, _ = motion.pick(int(round(u)), int(round(v)), "auto", name, a.grasp)
             print("   ", msg)
-            sk.place(int(round(tu)), int(round(tv)), "auto")
+            motion.place(int(round(tu)), int(round(tv)), "auto")
             time.sleep(1.0)
             q = objects(a.cam_port)[name]
             inside = abs(q[0] - TRAY_XY[0]) < TRAY_HALF[0] and abs(q[1] - TRAY_XY[1]) < TRAY_HALF[1]
             results.append((name, inside, f"final {np.round(q, 3).tolist()}"))
-        except SkillError as e:
-            results.append((name, False, f"SkillError: {e}"))
-            sk.home()
+        except MotionError as e:
+            results.append((name, False, f"MotionError: {e}"))
+            motion.home()
     robot.close()
     return results
 

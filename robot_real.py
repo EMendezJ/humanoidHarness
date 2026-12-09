@@ -3,7 +3,7 @@
 Same interface as robot_sim.SimRobot. Not built on xr_teleoperate's G1_29_ArmController on purpose:
 that class starts publishing with q_target = zeros(14) at a 20 rad/s limit, so the arms snap to the
 zero pose the moment it is created. This controller starts by holding the measured pose, and its
-250 Hz publisher rate-limits every arm target on top of the skills' own speed limit.
+250 Hz publisher rate-limits every arm target on top of the motion primitives' own speed limit.
 """
 import json
 import os
@@ -48,7 +48,7 @@ class RealRobot:
                 raise RuntimeError(f"no rt/lowstate on {iface}: check the cable/interface and that the robot is on")
             time.sleep(0.05)
 
-        # Lock every body joint where it is now; arms included, until the skills send targets.
+        # Lock every body joint where it is now; arms included, until the motion primitives send targets.
         low = self._low
         q_now = np.array([low.motor_state[i].q for i in range(NUM_BODY)])
         self.msg = unitree_hg_msg_dds__LowCmd_()

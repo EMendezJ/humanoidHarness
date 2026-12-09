@@ -10,7 +10,7 @@ import cv2
 
 from kinematics import G1Kinematics, project
 from robot_sim import SimRobot, SCENES, TRAY_XY, TRAY_HALF
-from skills import Skills, SkillError, annotate
+from motion import Motion, MotionError, annotate
 
 
 def run(seed, scene, save_dir=None, video=None, seg=None, grasp="arriba"):
@@ -18,11 +18,11 @@ def run(seed, scene, save_dir=None, video=None, seg=None, grasp="arriba"):
     robot = SimRobot(kin, seed=seed, scene=scene)
     if video:
         robot.start_recording(video)
-    sk = Skills(robot, kin, max_qd=0.5, log=lambda s: setattr(robot, "caption", s), segmenter=seg)
+    motion = Motion(robot, kin, max_qd=0.5, log=lambda s: setattr(robot, "caption", s), segmenter=seg)
     sent = []
     command = robot.command_arm
     robot.command_arm = lambda q, tau=None: (sent.append(np.array(q)), command(q, tau))
-    sk.home()
+    motion.home()
     # A free spot in the tray for each object (the oracle never stacks them).
     spots = [(-0.025, -0.045), (0.022, 0.03)]
     results = []
@@ -30,22 +30,22 @@ def run(seed, scene, save_dir=None, video=None, seg=None, grasp="arriba"):
         u, v = project(kin.pelvis_to_cam(p), robot.K)
         tu, tv = project(kin.pelvis_to_cam(np.array([TRAY_XY[0] + dx, TRAY_XY[1] + dy, 0.0])), robot.K)
         try:
-            msg, _, _ = sk.pick(int(round(u)), int(round(v)), "auto", name, grasp)
+            msg, _, _ = motion.pick(int(round(u)), int(round(v)), "auto", name, grasp)
             print("   ", msg)
-            sk.place(int(round(tu)), int(round(tv)), "auto")
+            motion.place(int(round(tu)), int(round(tv)), "auto")
             robot.sleep(1.0)
             q = robot.object_positions()[name]
             inside = abs(q[0] - TRAY_XY[0]) < TRAY_HALF[0] and abs(q[1] - TRAY_XY[1]) < TRAY_HALF[1]
             results.append((name, inside, f"final {np.round(q, 3).tolist()}"))
-        except SkillError as e:
-            results.append((name, False, f"SkillError: {e}"))
+        except MotionError as e:
+            results.append((name, False, f"MotionError: {e}"))
             robot.caption = f"RECHAZADO: {e}"
             robot.sleep(2.0)
-            sk.home()
+            motion.home()
         if save_dir:
-            cv2.imwrite(os.path.join(save_dir, f"{scene}_seed{seed}_{name}.png"), annotate(sk.look())[:, :, ::-1])
+            cv2.imwrite(os.path.join(save_dir, f"{scene}_seed{seed}_{name}.png"), annotate(motion.look())[:, :, ::-1])
     robot.close()
-    hits = sum(bool(sk.collision.check(q)) for q in sent)
+    hits = sum(bool(motion.collision.check(q)) for q in sent)
     results.append(("(auditoría)", hits == 0, f"{hits} de {len(sent)} configuraciones enviadas con autocolisión"))
     return results
 

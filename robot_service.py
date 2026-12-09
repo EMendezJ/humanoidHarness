@@ -1,10 +1,10 @@
 """Robot service: the only process that commands the robot (sim, fake G1 or real G1).
 
 An agent never touches the robot. It sends tool calls to this process, and this process checks each
-call, asks the operator when required, runs it with skills.py and writes it to an audit log. The
+call, asks the operator when required, runs it with motion.py and writes it to an audit log. The
 limits live here, so no agent can change them:
 
-  - arms that may move, joint speed (capped per backend) and the workspace box of skills.py,
+  - arms that may move, joint speed (capped per backend) and the workspace box of motion.py,
   - the operator's arm switch: a motion runs only while <operator-dir>/armed exists, and removing the
     file in the middle of a motion freezes the arms (the agent's sandbox must not see that folder),
   - the operator's Enter before each motion (real robot, unless --auto),
@@ -45,7 +45,7 @@ import numpy as np
 import zmq
 
 from kinematics import G1Kinematics
-from skills import Skills, SkillError, OperatorRejected, Stopped, GRASPS, WORKSPACE, annotate
+from motion import Motion, MotionError, OperatorRejected, Stopped, GRASPS, WORKSPACE, annotate
 from hand_model import OPEN as HAND_OPEN, CLOSED as HAND_CLOSED
 
 DEFAULT_PORT = 55620
@@ -57,7 +57,7 @@ HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED}
 
 class ToolError(Exception):
     """Error shape every client sees. retry: the agent can try again with other arguments. reason: with
-    code "skill", what refused the call (skills.REASONS), so a controller reacts without reading the
+    code "skill", what refused the call (motion.REASONS), so a controller reacts without reading the
     message."""
     def __init__(self, code, message, retry=False, reason=None):
         super().__init__(message)
@@ -84,7 +84,7 @@ class Tool:
     params: dict        # JSON Schema properties; "default" fills an optional argument that is missing
     required: tuple
     run: Callable       # run(host, args) -> (text, data, images); args already checked against params
-    motion: bool = False  # moves the robot: needs the operator switch, and a stop applies
+    moves: bool = False   # moves the robot: needs the operator switch, and a stop applies
     grid: bool = False    # the full camera frames it returns get the pixel grid that agents point with
 
     def schema(self):
@@ -97,48 +97,48 @@ class Tool:
 
 
 def _look(h, a):
-    return h.skills.status(), {"hands": h.skills.hands()}, [h.skills.look()]
+    return h.motion.status(), {"hands": h.motion.hands()}, [h.motion.look()]
 
 
 def _status(h, a):
-    return h.skills.status(), {"hands": h.skills.hands()}, []
+    return h.motion.status(), {"hands": h.motion.hands()}, []
 
 
 def _inspect_point(h, a):
-    return h.skills.inspect_point(a["x"], a["y"])
+    return h.motion.inspect_point(a["x"], a["y"])
 
 
 def _pick(h, a):
-    return h.skills.pick(a["x"], a["y"], a["hand"], a["object"], a["grasp"])
+    return h.motion.pick(a["x"], a["y"], a["hand"], a["object"], a["grasp"])
 
 
 def _place(h, a):
-    return h.skills.place(a["x"], a["y"], a["hand"])
+    return h.motion.place(a["x"], a["y"], a["hand"])
 
 
 def _home(h, a):
-    return h.skills.home()
+    return h.motion.home()
 
 
 def _joint_state(h, a):
-    js = _plain(h.skills.joint_state())
+    js = _plain(h.motion.joint_state())
     return json.dumps(js), js, []
 
 
 def _depth(h, a):
-    return h.skills.depth_view()
+    return h.motion.depth_view()
 
 
 def _move_tcp(h, a):
     p = [float(a["x"]), float(a["y"]), float(a["z"])]
-    return h.skills.move_tcp(h.one_hand(a["hand"]), p, a["grasp"], float(a["pitch"]), float(a["yaw"]), a["mode"],
+    return h.motion.move_tcp(h.one_hand(a["hand"]), p, a["grasp"], float(a["pitch"]), float(a["yaw"]), a["mode"],
                              float(a["clear_radius"]))
 
 
 def _set_hand(h, a):
     pos = a["position"]
     q6 = HAND_PRESETS[pos] if isinstance(pos, str) else np.array(pos, float)
-    return h.skills.set_hand_to(h.one_hand(a["hand"]), q6, a["object"])
+    return h.motion.set_hand_to(h.one_hand(a["hand"]), q6, a["object"])
 
 
 def _camera_info(h, a):
@@ -188,15 +188,15 @@ def tool_catalog(arms):
         Tool("pick", "high",
              "Agarra el objeto que está en ese píxel: abre la mano, la lleva sobre el objeto, cierra y lo levanta "
              "10 a 20 cm (más si hay objetos altos cerca). Regresa una foto nueva y si los dedos hicieron contacto.",
-             {**xy, "hand": hand, "object": obj, "grasp": grasp}, ("x", "y", "object"), _pick, motion=True, grid=True),
+             {**xy, "hand": hand, "object": obj, "grasp": grasp}, ("x", "y", "object"), _pick, moves=True, grid=True),
         Tool("place", "high",
              "Lleva el objeto sostenido sobre ese píxel, lo baja hasta la superficie, lo suelta y regresa el brazo "
              "a la pose de espera. Regresa una foto nueva.",
              {**xy, "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
-             ("x", "y"), _place, motion=True, grid=True),
+             ("x", "y"), _place, moves=True, grid=True),
         Tool("home", "high",
              "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista de la cámara).",
-             {}, (), _home, motion=True, grid=True),
+             {}, (), _home, moves=True, grid=True),
         Tool("joint_state", "low",
              "Lee el estado de los brazos: ángulos medidos y comandados (rad), posición (m) y orientación (grados) "
              "del punto de la herramienta en el marco de la pelvis, dedos (0 abierto, 1 cerrado) y qué sostiene "
@@ -220,7 +220,7 @@ def tool_catalog(arms):
               "clear_radius": {"type": "number", "minimum": 0, "maximum": 0.08, "default": 0.0,
                                "description": "Radio en metros alrededor del objetivo donde la mano puede entrar "
                                               "junto a un objeto (como pick). 0 = no tocar nada (por defecto)."}},
-             ("x", "y", "z"), _move_tcp, motion=True, grid=True),
+             ("x", "y", "z"), _move_tcp, moves=True, grid=True),
         Tool("set_hand", "low",
              "Pone los dedos de una mano en una posición. Abrir una mano que sostiene algo lo suelta. Cerrar con "
              "'object' y con contacto en los dedos marca la mano como sosteniendo ese objeto.",
@@ -231,7 +231,7 @@ def tool_catalog(arms):
                            "description": "open, closed, o 6 valores de 0 (abierto) a 1 (cerrado): rotación del "
                                           "pulgar, pulgar, índice, medio, anular, meñique."},
               "object": {**obj, "description": "Nombre del objeto que la mano agarra al cerrar"}},
-             ("position",), _set_hand, motion=True, grid=True),
+             ("position",), _set_hand, moves=True, grid=True),
         Tool("camera_info", "internal", "Matriz K de la cámara y tamaño de la imagen.", {}, (), _camera_info),
         Tool("sim_objects", "internal", "Posición real de cada objeto, solo en la simulación (pruebas).",
              {}, (), _sim_objects),
@@ -319,20 +319,20 @@ def _plain(x):
 
 # ==================================================================== the tool host
 class ToolHost:
-    """Runs the catalog's tools on Skills with the service's checks. Used in-process by agent.py too."""
+    """Runs the catalog's tools on Motion with the service's checks. Used in-process by agent.py too."""
 
-    def __init__(self, skills, backend, operator_dir=None, audit_dir=None, log=print, unattended=False):
+    def __init__(self, motion, backend, operator_dir=None, audit_dir=None, log=print, unattended=False):
         """unattended (sim and fake only): no Enter at start-up and no lowering at the end."""
         if unattended and backend == "real":
             raise ValueError("unattended no se permite con el robot real")
-        self.skills, self.robot, self.backend = skills, skills.robot, backend
+        self.motion, self.robot, self.backend = motion, motion.robot, backend
         self.unattended = unattended
-        self.arms = tuple(skills.arms)
+        self.arms = tuple(motion.arms)
         self.catalog = tool_catalog(self.arms)
         self.operator_dir = os.path.expanduser(operator_dir) if operator_dir else None
         self.audit_dir = audit_dir
-        self.stop = skills.stop if skills.stop is not None else threading.Event()
-        skills.stop = self.stop
+        self.stop = motion.stop if motion.stop is not None else threading.Event()
+        motion.stop = self.stop
         self.log = log
         self.busy = None
         self.n_img = 0
@@ -366,11 +366,11 @@ class ToolHost:
             if tool is None:
                 raise ToolError("bad_request", f"herramienta desconocida '{name}'")
             checked = check_args(tool, args)
-            if tool.motion:
-                text, data, images = self._motion(name, tool.run, self, checked)
-                data = {**data, "hands": self.skills.hands()}
+            if tool.moves:
+                text, data, images = self._run_motion(name, tool.run, self, checked)
+                data = {**data, "hands": self.motion.hands()}
                 if name != "home":
-                    text += " " + self.skills.status()
+                    text += " " + self.motion.status()
             else:
                 text, data, images = self._run(tool.run, self, checked)
             data = _plain(data)
@@ -395,13 +395,13 @@ class ToolHost:
             return fn(*a)
         except ToolError:
             raise
-        except SkillError as e:
+        except MotionError as e:
             raise ToolError("skill", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
             raise ToolError("internal", f"falla interna del robot: {e}")
 
-    def _motion(self, name, fn, *a):
+    def _run_motion(self, name, fn, *a):
         if not self.armed():
             raise ToolError("disarmed", "el robot está desarmado: el operador debe armarlo antes de mover. "
                                         "Espera instrucciones.")
@@ -423,7 +423,7 @@ class ToolHost:
             raise ToolError("stopped", f"{e}{reason}. Espera nuevas instrucciones.")
         except OperatorRejected as e:
             raise ToolError("rejected", str(e))
-        except SkillError as e:
+        except MotionError as e:
             raise ToolError("skill", str(e), retry=True, reason=e.reason)
         except Exception as e:
             traceback.print_exc()
@@ -436,7 +436,7 @@ class ToolHost:
     def freeze(self):
         """Hold the arms at their measured pose."""
         q = self.robot.arm_q()
-        self.robot.command_arm(q, self.skills.kin.gravity_tau(q))
+        self.robot.command_arm(q, self.motion.kin.gravity_tau(q))
         self.log("[detenido: brazos quietos en su posición actual]")
 
     # ------------------------------------------------------------ audit log
@@ -458,14 +458,14 @@ class ToolHost:
     def startup(self):
         """Real robot: raise the working arm(s) to the ready pose with the table away."""
         if self.backend == "sim":
-            self.skills.home()          # start with the hands up and out of the camera's view
+            self.motion.home()          # start with the hands up and out of the camera's view
             return
-        sk = self.skills
+        motion = self.motion
         print("Subiendo el brazo a la pose de espera (mesa lejos)...")
         for side in self.arms:
             try:
-                sk._play(side, sk.route(side, sk.ready_q[side]))
-            except SkillError as e:
+                motion._play(side, motion.route(side, motion.ready_q[side]))
+            except MotionError as e:
                 print(f"No subo el brazo {side}: {e}")
                 raise SystemExit(1)
         if not self.unattended:
@@ -474,18 +474,18 @@ class ToolHost:
     def shutdown(self, q_start):
         """Real robot: once this process exits nothing commands the arms, so lower them first."""
         if self.backend != "sim" and not self.unattended:
-            sk = self.skills
+            motion = self.motion
             try:
                 if input("\nAleja la mesa y presiona Enter para bajar el brazo a como estaba al inicio "
                          "(q = dejarlo donde está): ").strip().lower() != "q":
                     self.stop.clear()
                     for side, sl in (("left", slice(0, 7)), ("right", slice(7, 14))):
                         if side in self.arms:
-                            sk._play(side, sk.route(side, sk.ready_q[side]))
-                            sk._play(side, sk.route(side, q_start[sl]))
+                            motion._play(side, motion.route(side, motion.ready_q[side]))
+                            motion._play(side, motion.route(side, q_start[sl]))
             except (KeyboardInterrupt, EOFError):
                 pass
-            except SkillError as e:
+            except MotionError as e:
                 print(f"No bajo el brazo automáticamente: {e}")
         self.robot.close()
 
@@ -532,7 +532,7 @@ def make_confirm(view):
 
 
 def build_host(a, audit_dir=None):
-    """Robot + Skills + ToolHost from the add_backend_args options. Returns (host, q_start)."""
+    """Robot + Motion + ToolHost from the add_backend_args options. Returns (host, q_start)."""
     kin = G1Kinematics()
     arms = ("left", "right") if a.arms == "both" else (a.arms,)
     if a.backend == "sim":
@@ -566,9 +566,9 @@ def build_host(a, audit_dir=None):
             print(f"\033[33mSAM2 no responde en tcp://{a.seg_host}:{a.seg_port} (¿corriste start_seg.sh?); "
                   f"el pick usará solo la depth del clic\033[0m")
             segmenter = None
-    skills = Skills(robot, kin, table_z=a.table_z, max_qd=speed, confirm=make_confirm(a.view) if ask else None,
+    motion = Motion(robot, kin, table_z=a.table_z, max_qd=speed, confirm=make_confirm(a.view) if ask else None,
                     log=log, arms=arms, segmenter=segmenter, stop=threading.Event())
-    host = ToolHost(skills, a.backend, operator_dir=a.operator_dir, audit_dir=audit_dir, log=log,
+    host = ToolHost(motion, a.backend, operator_dir=a.operator_dir, audit_dir=audit_dir, log=log,
                     unattended=a.unattended)
     return host, robot.arm_q()
 
@@ -613,7 +613,7 @@ def _control_loop(host, ctx, endpoint, info):
 
 def serve(host, bind, port):
     ctx = zmq.Context.instance()
-    info = {"backend": host.backend, "arms": list(host.arms), "speed": host.skills.max_qd,
+    info = {"backend": host.backend, "arms": list(host.arms), "speed": host.motion.max_qd,
             "operator_switch": host.operator_dir is not None}
     threading.Thread(target=_control_loop, args=(host, ctx, f"tcp://{bind}:{port + 1}", info), daemon=True).start()
     sock = ctx.socket(zmq.REP)
@@ -621,7 +621,7 @@ def serve(host, bind, port):
     poller = zmq.Poller()
     poller.register(sock, zmq.POLLIN)
     print(f"Servicio del robot [{host.backend}] en tcp://{bind}:{port} (control {port + 1}). "
-          f"Brazos: {', '.join(host.arms)}. Velocidad {host.skills.max_qd} rad/s. Ctrl+C sin movimiento = salir.")
+          f"Brazos: {', '.join(host.arms)}. Velocidad {host.motion.max_qd} rad/s. Ctrl+C sin movimiento = salir.")
     while True:
         if not poller.poll(200):
             continue
