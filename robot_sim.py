@@ -7,6 +7,7 @@ motion chain and Fable's decisions, not grasp physics.
 """
 import os
 import subprocess
+import threading
 import unicodedata
 import time
 import cv2
@@ -174,7 +175,10 @@ class SimRobot:
         self.viewer = None
         if viewer:
             from mujoco import viewer as mj_viewer
+            before = set(threading.enumerate())
             self.viewer = mj_viewer.launch_passive(m, self.data)
+            # launch_passive keeps its render thread to itself: remember it, to join it in close().
+            self._viewer_threads = [t for t in threading.enumerate() if t not in before]
         self._apply_robot()
         mujoco.mj_forward(m, self.data)
         self.sleep(0.5)       # let objects settle on the table
@@ -234,9 +238,16 @@ class SimRobot:
         if self._rec:
             self.sleep(2.5)            # let the last frame (and the last words in the panel) linger
         self.stop_recording()
-        self.renderer.close()
+        # Viewer first. Without MUJOCO_GL=egl the camera renderer is a GLFW window too, and destroying it
+        # while the viewer thread still swaps buffers ends in GLXBadDrawable, a hang and an abort.
+        # The viewer thread must also finish its own GLFW clean-up before the process exits, or it races
+        # glfw.terminate() at exit and segfaults.
         if self.viewer is not None:
             self.viewer.close()
+            for t in self._viewer_threads:
+                t.join(5.0)
+            self.viewer = None
+        self.renderer.close()
 
     # ---------------------------------------------------------------- recording
     def start_recording(self, path, fps=30):
