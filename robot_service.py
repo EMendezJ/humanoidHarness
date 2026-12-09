@@ -319,7 +319,8 @@ def _plain(x):
 
 # ==================================================================== the tool host
 class ToolHost:
-    """Runs the catalog's tools on Motion with the service's checks. Used in-process by agent.py too."""
+    """Runs the catalog's tools on Motion with the service's checks. serve() puts it behind ZMQ; tests can
+    also call it in-process. Agents always go through the service (ADR-0001)."""
 
     def __init__(self, motion, backend, operator_dir=None, audit_dir=None, log=print, unattended=False):
         """unattended (sim and fake only): no Enter at start-up and no lowering at the end."""

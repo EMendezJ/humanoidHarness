@@ -83,15 +83,21 @@ Ahí usa siempre `PYTHONNOUSERSITE=1` (un numpy de `~/.local` rompe pinocchio).
 
 ```bash
 MUJOCO_GL=egl PYTHONNOUSERSITE=1 .venv/bin/python selftest_sim.py --seeds 5 --video runs/prueba.mp4   # sin API
-PYTHONNOUSERSITE=1 .venv/bin/python agent.py --backend sim --viewer --scene lata_caja --record runs/fable.mp4
+PYTHONNOUSERSITE=1 .venv/bin/python robot_service.py --backend sim --viewer --scene lata_caja --record runs/fable.mp4  # terminal 1
+PYTHONNOUSERSITE=1 .venv/bin/python agent.py                                                                         # terminal 2
 ```
+
+`agent.py` solo habla con el servicio del robot. Las opciones del robot (`--backend`, `--scene`, `--viewer`,
+`--record`, `--seg-host`, `--arms`, `--view`) van en `robot_service.py`. El video se cierra cuando detienes el
+servicio con Ctrl+C.
 
 La demo de arriba, con SAM2 en la GPU de la laptop:
 
 ```bash
 .venv-seg/bin/python segment.py serve --device cuda &      # venv con torch + sam2; checkpoint en .cache/models/
-MUJOCO_GL=egl PYTHONNOUSERSITE=1 .venv/bin/python agent.py --backend sim --scene recoger_mesa \
-    --seg-host 127.0.0.1 --record runs/demo.mp4 \
+MUJOCO_GL=egl PYTHONNOUSERSITE=1 .venv/bin/python robot_service.py --backend sim --scene recoger_mesa \
+    --seg-host 127.0.0.1 --record runs/demo.mp4 &
+PYTHONNOUSERSITE=1 .venv/bin/python agent.py \
     --task "Recoge la mesa: guarda en la charola azul solo los objetos cilíndricos, usando una mano para cada uno."
 ```
 
@@ -105,7 +111,7 @@ mano y para el objeto que carga; si algo estorba prueba trayectos más altos o s
 
 `fake_g1.py` envuelve la misma simulación y habla lo mismo que el G1 y su Jetson. Publica `rt/lowstate` y recibe
 `rt/lowcmd`. También usa los tópicos `rt/brainco/*` de las manos y responde como `cam_server.py`. Así
-`robot_real.py`, `check_real.py` y `agent.py --backend real` corren sin cambios contra la simulación.
+`robot_real.py`, `check_real.py` y `robot_service.py --backend fake` corren sin cambios contra la simulación.
 
 El fake usa el dominio DDS 1 en `lo`, como `unitree_mujoco`. El robot real usa el dominio 0. Los clientes eligen
 el dominio con `HH_DOMAIN`, que vale 0 si no se define. Un cliente en el dominio 0 no ve al fake. Si otro
@@ -115,7 +121,8 @@ Dos fuentes de estado mezclan sus mensajes sin ningún error.
 ```bash
 python fake_g1.py --scene lata_caja --viewer                                   # terminal 1
 HH_DOMAIN=1 python check_real.py status --iface lo                             # terminal 2
-HH_DOMAIN=1 python agent.py --backend real --iface lo --cam-host 127.0.0.1 --arms left
+python robot_service.py --backend fake --arms left                            # terminal 3: dominio 1, lo
+python agent.py                                                                # terminal 4
 MUJOCO_GL=egl python selftest_dds.py --scene lata_caja                         # sin API: arranca su propio fake
 ```
 
@@ -147,7 +154,7 @@ MUJOCO_GL=egl python selftest_service.py --seeds 2           # sin API: oráculo
 MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
 ```
 
-Sin `--service`, `agent.py` corre las mismas revisiones en su propio proceso, igual que antes.
+`agent.py` siempre usa el servicio. `--service` cambia la dirección, que por defecto es `127.0.0.1:55620`.
 
 #### Herramientas del servicio
 
@@ -298,7 +305,10 @@ arrancar.
 ### 5. Fable
 
 ```bash
-$P agent.py --backend real --arms left --iface enx0c37969f434c --cam-host <IP Jetson> --view
+$P robot_service.py --backend real --arms left --iface enx0c37969f434c --cam-host <IP Jetson> --view \
+    --operator-dir ~/hh_operator                                         # terminal 1: confirma cada movimiento aquí
+touch ~/hh_operator/armed                                                 # armar; rm para detener y desarmar
+$P agent.py                                                               # terminal 2
 ```
 
 #### Segmentación con SAM2

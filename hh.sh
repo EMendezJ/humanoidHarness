@@ -1,7 +1,8 @@
 #!/bin/bash
 # Run a humanoidHarness script on the G1's Jetson with its environment:
 #   ~/humanoidHarness/hh.sh check_real.py status
-#   ~/humanoidHarness/hh.sh agent.py --backend real --arms left
+#   ~/humanoidHarness/hh.sh robot_service.py --backend real --arms left --operator-dir ~/hh_operator
+#   ~/humanoidHarness/hh.sh agent.py
 cd "$(dirname "$0")"
 source ~/miniconda3/etc/profile.d/conda.sh && conda activate tv
 export PYTHONNOUSERSITE=1 HH_IFACE=${HH_IFACE:-eth0} HH_CAM_HOST=${HH_CAM_HOST:-127.0.0.1} HH_MARKER_SIZE=${HH_MARKER_SIZE:-0.17} HH_SEG_HOST=${HH_SEG_HOST:-127.0.0.1}

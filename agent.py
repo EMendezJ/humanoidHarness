@@ -1,18 +1,14 @@
 """Claude Fable 5.2 drives the G1 + BrainCo Revo2 for table-top pick-and-place.
 
-Fable sees the head camera and calls tools with pixel coordinates; motion.py turns those into
-solved, speed-limited arm motions. Each physical action waits for the operator's Enter on the real
-robot (--auto skips that).
+Fable sees the head camera and calls tools with pixel coordinates. The robot service
+(robot_service.py) checks each call and runs it with motion.py as solved, speed-limited arm motions.
+This process is only a client of the service and has no path to the robot (ADR-0001). The backend,
+the operator's confirmation and switch, SAM2, the viewer and the recording are options of the service.
 
-The tools run either in this process (robot_service.ToolHost, the same checks as the service) or in
-robot_service.py, reached with --service. With --service this process has no path to the robot.
-
-    # simulation (MuJoCo), no robot needed
-    MUJOCO_GL=egl python agent.py --backend sim
-    # real robot: G1 hanging in debug mode, cam_server.py running on the Jetson
-    python agent.py --backend real --iface enx0c37969f434c --cam-host 192.168.123.164
-    # through the robot service (started on its own, see robot_service.py)
-    python agent.py --service 127.0.0.1:55620
+    # 1. start the robot service, for example the simulation with a viewer
+    python robot_service.py --backend sim --viewer --scene lata_caja
+    # 2. run the agent against it
+    python agent.py [--service 127.0.0.1:55620] [--task "..."]
 """
 import argparse
 import base64
@@ -25,7 +21,8 @@ import traceback
 import anthropic
 import cv2
 
-from robot_service import ToolError, add_backend_args, build_host, run_dir
+from robot_service import ToolError, DEFAULT_PORT, run_dir
+from service_client import ServiceClient
 
 MODEL = "claude-fable-5-2"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -85,7 +82,7 @@ def strict_tool(t):
 
 class Session:
     def __init__(self, robot, effort, fast, run_dir, max_tokens=32000):
-        """robot: robot_service.ToolHost (in this process) or service_client.ServiceClient."""
+        """robot: service_client.ServiceClient (robot_service.ToolHost has the same interface, for tests)."""
         self.robot, self.effort, self.fast = robot, effort, fast
         # Fixed for the whole session (prompt cache + preserved thinking need an unchanged prefix).
         self.system = SYSTEM + ARMS_NOTE[tuple(robot.arms)]
@@ -240,29 +237,23 @@ class Session:
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    add_backend_args(ap)
-    ap.add_argument("--service", help="host:puerto de robot_service.py; sin esto el robot corre en este proceso")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--service", default=f"127.0.0.1:{DEFAULT_PORT}", help="host:puerto de robot_service.py")
     ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--fast", action="store_true", help="fast mode: ~2.5x tokens/s, precio x2")
     ap.add_argument("--task", help="primera instrucción (si no, se pregunta)")
     a = ap.parse_args()
 
-    if a.service:
-        from service_client import ServiceClient
-        host, _, port = a.service.rpartition(":")
+    host, _, port = a.service.rpartition(":")
+    try:
         robot = ServiceClient(host or "127.0.0.1", int(port), client="agent.py")
-        backend, local = robot.backend, None
-    else:
-        backend = a.backend
-        local, q_start = build_host(a, audit_dir=None)
-        robot = local
-        local.startup()
+    except ToolError as e:
+        ap.exit(1, f"{e.message}. Arranca primero robot_service.py (ver README, \"Servicio del robot\").\n")
 
-    rdir = run_dir("agent", backend)
+    rdir = run_dir("agent", robot.backend)
     session = Session(robot, a.effort, a.fast, rdir)
-    print(f"Fable 5.2 ({a.effort}{', fast' if a.fast else ''}) controlando el G1 [{backend}"
-          f"{' por ' + a.service if a.service else ''}]. Registro en {rdir}. Ctrl+C para salir.")
+    print(f"Fable 5.2 ({a.effort}{', fast' if a.fast else ''}) controlando el G1 [{robot.backend} por {a.service}]. "
+          f"Registro en {rdir}. Ctrl+C para salir.")
     try:
         task = a.task
         while True:
@@ -282,10 +273,7 @@ def main():
     except (KeyboardInterrupt, EOFError):
         print(f"\nsesión terminada, costo aproximado ${session.cost:.2f}")
     finally:
-        if local is not None:
-            local.shutdown(q_start)
-        else:
-            robot.close()
+        robot.close()
 
 
 if __name__ == "__main__":
