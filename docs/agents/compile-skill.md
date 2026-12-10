@@ -62,6 +62,14 @@ Rules for a controller:
 - Call the robot only through `ctx.call(tool, **args)` and `ctx.objects(text)`. Read facts from `.data`, never
   from `.text`.
 - Choose objects from `find_objects` data. Fixed pixels and fixed coordinates break when an object moves.
+  Furniture counts too: the robot never stands in the same place twice, so a cabinet front or a closed
+  drawer's face comes from `find_objects` in the same run, never from a constant.
+- Grip with margin. Aim at the middle of the part you grip, at least 2 cm from its ends and edges. Perception
+  and the real robot are off by about 1 cm, so a target near an end misses.
+- Measure again with the hand close. After the approach waypoint and before the hand closes, call
+  `find_objects` again and compute the grip target from the new data.
+- Tune each grip offset for one set of wrist angles, and use those angles for the last approach. When a move
+  to a waypoint is refused, try the other angles of a list you name as a constant.
 - End each step with `ctx.step(name, ok, measured, why)`: `ok` from what a tool measured, `measured` those
   values, `why` the failure in Spanish. A step that is not ok ends the run. These are the skill's own checks.
 - Start each step with a start check: when a tool shows that the step is already done, call

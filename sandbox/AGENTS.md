@@ -117,7 +117,15 @@ Controller rules:
 - Call the robot only through `ctx.call(tool, **args)` and `ctx.objects(text)`. `ctx.call` returns a result
   with `.text`, `.data` and `.images`. Read facts from `.data`, never from `.text`.
 - Compute every position from `find_objects` data, plus offsets you name as constants with a comment. The
-  objects move between runs, so a position copied from one run fails in the next.
+  objects move between runs, so a position copied from one run fails in the next. Furniture counts too: the
+  robot never stands in the same place twice, so a cabinet front or a closed drawer's face comes from
+  `find_objects` in the same run, never from a constant.
+- Grip with margin. Aim at the middle of the part you grip, at least 2 cm from its ends and edges. Perception
+  and the real robot are off by about 1 cm, so a target near an end misses.
+- Measure again with the hand close. After the approach waypoint and before the hand closes, call
+  `find_objects` again and compute the grip target from the new data.
+- Tune each grip offset for one set of wrist angles, and use those angles for the last approach. When a move
+  to a waypoint is refused, try the other angles of a list you name as a constant.
 - A refusal raises an exception with `.code` and `.reason`. Handle the reasons your exploration showed, for
   example a shorter move after `unreachable`. Let any other error end the run.
 - End each step with `ctx.step(name, ok, measured, why)`: `ok` from what a tool measured, `measured` those
@@ -132,7 +140,7 @@ Done when: `try_skill` prints OK from a fresh scene.
 
 ### 4. Verify
 
-Call `verify_skill` with the task, the scene and 2 seeds. It tests the controller on scenes it never saw. If a
+Call `verify_skill` with the task, the scene and 3 seeds. It tests the controller on scenes it never saw. If a
 run fails, read its error and its last calls, fix the controller, and verify again.
 
 The skill stays `new` after this step. Its trust comes later, from the tasks that use it.

@@ -396,7 +396,11 @@ class Motion:
         horizontal = (hi[1] - lo[1]) >= (hi[2] - lo[2])
         if max(hi[1] - lo[1], hi[2] - lo[2]) > 0.15:       # the edge of something wide (an open drawer), not a handle
             return None
+        # Along the handle, the midpoint of its extent: the camera sees the two posts better than the bar between
+        # them, so the median falls on one post or the other.
         center = np.median(h, axis=0)
+        along = 1 if horizontal else 2
+        center[along] = (lo[along] + hi[along]) / 2
         return dict(position=center, axis="y" if horizontal else "z",
                     length_m=float((hi[1] - lo[1]) if horizontal else (hi[2] - lo[2])), face_x=float(face))
 
