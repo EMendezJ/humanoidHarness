@@ -9,6 +9,7 @@ robot_service.py in its own process, plus the service's own checks.
   4. Bad arguments: a pixel outside the image returns "bad_request" and moves nothing.
   5. Low-level tools: joint_state, depth, a move_tcp into an object refused by the collision check, a
      move_tcp outside the box refused as bad_request, and a pick made only of move_tcp and set_hand.
+  6. The service dies in the middle of a call: the client raises "unavailable" instead of waiting forever.
 
     MUJOCO_GL=egl python selftest_service.py [--seeds 2] [--scenes lata_caja] [--backend sim|fake]
 """
@@ -144,6 +145,33 @@ def skill_checks(port, scene):
     return out
 
 
+def crash_check(port, backend, scene):
+    """The service dies in the middle of a call: the client raises "unavailable" within about 15 s and does not
+    hang (the control-port heartbeat in service_client.py)."""
+    import signal
+    svc = Service(port, backend, scene, 0, 0.5)
+    out = {}
+
+    def call():
+        try:
+            svc.client.call("ask_operator", {"message": "espera por favor", "timeout_s": 120})
+            out["r"] = "respondió"
+        except ToolError as e:
+            out["r"] = e.code
+    try:
+        t0 = time.time()
+        th = threading.Thread(target=call, daemon=True)
+        th.start()
+        time.sleep(2)
+        svc.proc.send_signal(signal.SIGKILL)
+        th.join(30)
+        secs = time.time() - t0 - 2
+        return [("servicio cae a media llamada", not th.is_alive() and out.get("r") == "unavailable",
+                 f"{'sigue esperando' if th.is_alive() else out['r']} a los {secs:.0f} s")]
+    finally:
+        svc.close()
+
+
 def lowlevel(port, backend, scene, kin):
     """The low-level tools: reads, refusals, and a pick built from move_tcp and set_hand."""
     out = []
@@ -237,6 +265,7 @@ def main():
     if not a.only_skills:
         extra_checks += [] if a.only_lowlevel else checks(a.port, a.backend, scenes[0], kin)
         extra_checks += lowlevel(a.port, a.backend, scenes[0], kin)
+        extra_checks += crash_check(a.port, a.backend, scenes[0])
     if a.backend == "sim" and not a.only_lowlevel:
         extra_checks += skill_checks(a.port, "lata_vaso")
     for name, passed, info in extra_checks:

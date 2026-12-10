@@ -64,7 +64,7 @@ A change to `motion.py`, `robot_service.py` or `robot_sim.py` is done when these
 
 ```bash
 python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12
-python selftest_service.py --seeds 1     # same through the service, plus stop, switch, low-level tools and run_skill: 24/24
+python selftest_service.py --seeds 1     # same through the service, plus stop, switch, low-level tools, service crash and run_skill: 25/25
 ```
 
 A change to `skill_library.py` or to the `run_skill`, `confirm_run` or `ask_operator` tools is done when

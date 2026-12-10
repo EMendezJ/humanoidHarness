@@ -29,6 +29,7 @@ class ServiceClient:
         self._connect()
         info = self.info()
         self.arms, self.backend = tuple(info["arms"]), info["backend"]
+        self.pid = info.get("pid")      # a new pid means the service restarted and lost the call in progress
 
     def _connect(self):
         if self.sock is not None:
@@ -68,6 +69,7 @@ class ServiceClient:
 
     def call_raw(self, name, args=None, timeout_s=None):
         """Same as call(), with the images as the service sent them (base64 JPEG)."""
+        self.pid = self.info().get("pid")   # the service this call goes to; raises unavailable when it is down
         self.sock.send_json({"tool": name, "args": args or {}, "client": self.client})
         try:
             reply = self._recv(timeout_s)
@@ -84,14 +86,37 @@ class ServiceClient:
                             e.get("reason"))
         return ToolResult(reply.get("text", ""), reply.get("data") or {}, reply.get("images", []))
 
+    HEARTBEAT_S = 2.0   # while a call runs, ask the control port this often whether the service is alive
+    HEARTBEAT_MISSES = 3  # control answers missed in a row before the service counts as gone
+
     def _recv(self, timeout_s):
-        waited = 0.0
+        waited, next_beat, misses = 0.0, self.HEARTBEAT_S, 0
         while not self.sock.poll(200):   # short polls, so Ctrl+C reaches the caller at once
             waited += 0.2
             if timeout_s is not None and waited >= timeout_s:
                 self._connect()          # a REQ socket that missed its reply cannot send again
                 raise ToolError("unavailable", f"el servicio del robot no respondió en {timeout_s:.0f} s")
+            if waited >= next_beat:
+                next_beat = waited + self.HEARTBEAT_S
+                gone = self._gone()
+                misses = misses + 1 if gone == "silent" else 0
+                if gone == "restarted" or misses >= self.HEARTBEAT_MISSES:
+                    self._connect()
+                    why = ("se reinició" if gone == "restarted" else
+                           f"dejó de responder (sin respuesta en {misses} revisiones seguidas)")
+                    raise ToolError("unavailable", f"el servicio del robot {why} durante la llamada: la llamada se "
+                                                   f"perdió. No sabes dónde quedaron los brazos. Espera "
+                                                   f"instrucciones de la persona.")
         return json.loads(self.sock.recv())
+
+    def _gone(self):
+        """None while the same service answers on the control port; "silent" when it does not answer;
+        "restarted" when another process answers."""
+        try:
+            pid = self.info().get("pid")
+        except ToolError:
+            return "silent"
+        return "restarted" if self.pid is not None and pid != self.pid else None
 
     @staticmethod
     def _decode(b64):

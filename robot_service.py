@@ -882,7 +882,7 @@ def _control_loop(host, ctx, endpoint, info):
 
 def serve(host, bind, port):
     ctx = zmq.Context.instance()
-    info = {"backend": host.backend, "arms": list(host.arms), "speed": host.motion.max_qd,
+    info = {"backend": host.backend, "arms": list(host.arms), "speed": host.motion.max_qd, "pid": os.getpid(),
             "operator_switch": host.operator_dir is not None, "sim": host.sim_info}
     threading.Thread(target=_control_loop, args=(host, ctx, f"tcp://{bind}:{port + 1}", info), daemon=True).start()
     sock = ctx.socket(zmq.REP)
