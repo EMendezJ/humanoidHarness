@@ -4,7 +4,11 @@ reference for the open_drawer and close_drawer skills; the ground truth (sim_obj
 
 Each seed passes when the drawer opened at least 17 cm, both cups ended inside it, and it closed to under 2 cm.
 
+--tools does the same with grasp_handle, pull_until and push_until only (no offsets, no wrist angles), and
+also closes the drawer from the cajon_abierto scene. It is the test for those tools (docs/adr/0009).
+
     MUJOCO_GL=egl python selftest_drawer.py [--seeds 3] [--depth-shift 8] [--port 55670] [--snapshots runs/cajon]
+    MUJOCO_GL=egl python selftest_drawer.py --tools [--seed-start 100]
     python selftest_drawer.py --seeds 1 --viewer          # watch it in the MuJoCo window (needs a display)
 """
 import argparse
@@ -53,7 +57,30 @@ def move_handle(c, side, dx, dy=0.0):
     c.call("home")
 
 
-def run(port, seed, depth_shift, viewer=False, snapshots=None):
+def with_tools(c, push, distance):
+    """grasp_handle, then pull_until or push_until, then let go and go home. Returns the distance moved."""
+    side = c.call("grasp_handle", {"hand": "auto"}).data["hand"]
+    moved = c.call("push_until" if push else "pull_until", {"distance": distance}).data["moved_m"]
+    c.call("set_hand", {"hand": side, "position": "open"})
+    c.call("home")
+    return moved
+
+
+def run_close(port, seed, depth_shift):
+    """cajon_abierto: close the open drawer with the tools only."""
+    svc = LocalService(port, "sim", "cajon_abierto", seed, 0.5, extra=["--no-skill-log", "--depth-shift", str(depth_shift)])
+    c = svc.client
+    try:
+        with_tools(c, True, TRAVEL + 0.01)
+        closed = c.call("sim_objects").data["cajon_abierto_m"][0]
+        return [(f"semilla {seed} cerrar abierto", closed < 0.02, f"quedó abierto {closed * 100:.1f} cm")]
+    except ToolError as e:
+        return [(f"semilla {seed} cerrar abierto", False, f"{e.code} {e.reason}: {e.message}")]
+    finally:
+        svc.close()
+
+
+def run(port, seed, depth_shift, viewer=False, snapshots=None, tools=False):
     extra = ["--no-skill-log", "--depth-shift", str(depth_shift)] + (["--viewer"] if viewer else [])
     svc = LocalService(port, "sim", "cajon", seed, 0.5, extra=extra)
     c = svc.client
@@ -66,7 +93,10 @@ def run(port, seed, depth_shift, viewer=False, snapshots=None):
 
     try:
         snap("1_cerrado")
-        move_handle(c, "right", -TRAVEL)
+        if tools:
+            with_tools(c, False, TRAVEL)
+        else:
+            move_handle(c, "right", -TRAVEL)
         snap("2_abierto")
         opened = c.call("sim_objects").data["cajon_abierto_m"][0]
         out.append((f"semilla {seed} abrir", opened > 0.17, f"abrió {opened * 100:.1f} cm"))
@@ -79,7 +109,10 @@ def run(port, seed, depth_shift, viewer=False, snapshots=None):
             c.call("pick", {"x": o["pixel"][0], "y": o["pixel"][1], "hand": side, "object": f"vaso {o['color']}"})
             c.call("place_at", {"x": face + DROP[0], "y": mid + (DROP[1] if side == "left" else -DROP[1]), "hand": side})
         snap("3_vasos_dentro")
-        move_handle(c, "right", +TRAVEL, -0.04)
+        if tools:
+            with_tools(c, True, TRAVEL + 0.01)
+        else:
+            move_handle(c, "right", +TRAVEL, -0.04)
         snap("4_cerrado")
         t = c.call("sim_objects").data
         closed = t["cajon_abierto_m"][0]
@@ -103,8 +136,13 @@ def main():
     ap.add_argument("--port", type=int, default=55670)
     ap.add_argument("--viewer", action="store_true", help="ventana de MuJoCo (necesita pantalla)")
     ap.add_argument("--snapshots", help="carpeta para una foto de la cámara en cada etapa")
+    ap.add_argument("--tools", action="store_true", help="solo grasp_handle, pull_until y push_until")
+    ap.add_argument("--seed-start", type=int, default=0)
     a = ap.parse_args()
-    results = [r for seed in range(a.seeds) for r in run(a.port, seed, a.depth_shift, a.viewer, a.snapshots)]
+    seeds = range(a.seed_start, a.seed_start + a.seeds)
+    results = [r for seed in seeds for r in run(a.port, seed, a.depth_shift, a.viewer, a.snapshots, a.tools)]
+    if a.tools:
+        results += [r for seed in seeds for r in run_close(a.port, seed, a.depth_shift)]
     ok = 0
     for name, passed, info in results:
         ok += passed

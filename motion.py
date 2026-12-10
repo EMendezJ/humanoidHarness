@@ -33,6 +33,14 @@ GRASP_DEPTHS = (0.045, 0.035, 0.025)
 MIN_GRASP_H = 0.025
 SIDE_GRASP_H = (0.04, 0.07)  # side grasp: tool point height above the support (raised toward the top if needed)
 HAND_CLEARANCE = 0.01  # hand and carried object must stay this far above the table and other objects
+# Furniture handles (grasp_handle, pull_until, push_until, docs/adr/0009). The wrist turns toward the midline,
+# so the forearm stays clear of the furniture's front; the planner takes the first orientation that works.
+HAND_HOOK = np.array([0.0, 0.0, 0.6, 0.6, 0.6, 0.6])   # fingers half bent, thumb out: slides over a bar
+HANDLE_ORIENTATIONS = [(p, y) for y in (50, 40, 60, 30, 20, 0) for p in (0, 15, 30)]
+HANDLE_ABOVE = 0.07      # m: the approach point above the bar, then straight down onto it
+HANDLE_CLEAR = 0.08      # m: radius around the bar (and around a pulled path) where the hand may enter
+HANDLE_STEP = 0.05       # m: longest straight segment of a pull or push
+HANDLE_TURNS = [(0, 0), (0, 10), (0, -10), (15, 0), (-10, 0), (0, 20), (0, -20)]   # (pitch, yaw) changes while holding
 TRAVEL_EXTRA = (0.10, 0.15, 0.20)  # approach/lift heights tried, so a carried object clears tall neighbours
 CARRIED_RADIUS = 0.03  # carried object modelled as an upright cylinder hanging below the tool point
 COLLISION_STEP = 0.03  # rad, joint-space sampling of every planned motion for the self-collision check
@@ -77,6 +85,10 @@ REASONS = COLLISION_REASONS + (
     "ready_unreachable",    # the ready pose has no IK solution (start-up)
     "skill_failed",         # a compiled skill ran but its own success test failed (run_skill)
     "holding_handle",       # the hand holds a fixed handle: only straight moves, no pick, place or home
+    "no_handle",            # grasp_handle: find_objects sees no handle (or none near the given pixel)
+    "ambiguous_handle",     # grasp_handle: several handles and no pixel to choose one
+    "no_contact",           # grasp_handle: the fingers closed without touching the handle
+    "not_holding_handle",   # pull_until / push_until with a hand that holds no fixed handle
 )
 
 
@@ -499,7 +511,11 @@ class Motion:
     def _fingers_as_they_are(self, side):
         """Hand surface for the fingers' current command (move_tcp never moves them), instead of the open and
         closed hand together. A hooked or closed hand then fits in front of a handle."""
-        cmd = np.round(np.asarray(self.robot.hand_state(side), float), 2)
+        return self._fingers_at(side, self.robot.hand_state(side))
+
+    def _fingers_at(self, side, cmd):
+        """Hand surface (TCP frame) with the fingers held at cmd."""
+        cmd = np.round(np.asarray(cmd, float), 2)
         key = (side, tuple(cmd))
         if key not in self._finger_pts:
             self._finger_pts[key] = self._revo2[side].surface_points(np.maximum(cmd, 0.0), 150) - TCP_OFFSET[side]
@@ -1184,6 +1200,140 @@ class Motion:
         data = dict(hand=side, command=q6, measured=state, contact=contact, released=released,
                     held=self.held[side]["name"] if self.held[side] else None)
         return msg, data, [self.look()]
+
+    # ---------------------------------------------------------------- furniture (docs/adr/0009)
+    def _choose_handle(self, u=None, v=None):
+        """The handle that find_objects sees: the only one, or the one nearest the pixel (u, v)."""
+        _, data, _ = self.find_objects()
+        objs = [o for o in data["objects"] if o["handle"]]
+        if not objs:
+            raise MotionError("no_handle", "find_objects no ve ninguna jaladera sobre la mesa")
+        if u is None or v is None:
+            if len(objs) > 1:
+                raise MotionError("ambiguous_handle", f"veo {len(objs)} jaladeras: da x, y con el píxel de una")
+            return objs[0]
+        def dist(o):
+            px = o["handle"]["pixel"] or o["pixel"]
+            return np.hypot(px[0] - u, px[1] - v)
+        best = min(objs, key=dist)
+        if dist(best) > 80:
+            raise MotionError("no_handle", f"no hay una jaladera cerca del píxel ({u}, {v})")
+        return best
+
+    def grasp_handle(self, hand="auto", u=None, v=None, name="jaladera"):
+        """Find the handle, plan a hooked hand onto it from above (the first wrist orientation that reaches it
+        without collisions), close the fingers and hold it as fixed. The hand's grip is checked by contact."""
+        obj = self._choose_handle(u, v)
+        h = np.asarray(obj["handle"]["position"], float)
+        sides = [self._pick_side(hand, h)] if hand != "auto" or len(self.arms) == 1 else (
+            ["right", "left"] if h[1] < 0 else ["left", "right"])
+        sides = [s_ for s_ in sides if s_ in self.arms]
+        rgb, depth, K = self._frame()
+        if depth is None:
+            raise MotionError("no_depth", "grasp_handle necesita la imagen de profundidad")
+        support = self._support_near(depth, K, h, HANDLE_CLEAR + 0.02, HANDLE_CLEAR + 0.08, pct=10)
+        scene = self._scene(depth, K, target=h, support=support, r=HANDLE_CLEAR)
+        errors, plan = [], None
+        for side in sides:
+            if self.held[side]:
+                errors.append(MotionError("hand_full", f"la mano {side} ya sostiene '{self.held[side]['name']}'"))
+                continue
+            self._pts_now[side] = self._fingers_at(side, HAND_HOOK)
+            try:
+                segs, (pitch, yaw) = self._plan(side, [("free", h + [0, 0, HANDLE_ABOVE]), ("line", h)], scene=scene,
+                                                carry=[False, False], orientations=HANDLE_ORIENTATIONS, grasp="arriba")
+                plan = (side, segs, pitch, yaw)
+                break
+            except MotionError as e:
+                errors.append(e)
+            finally:
+                self._pts_now[side] = None
+        if plan is None:
+            errors.sort(key=lambda e: 0 if e.reason in COLLISION_REASONS else 1)
+            raise errors[0]
+        side, segs, pitch, yaw = plan
+        summary = (f"GRASP_HANDLE mano {side}: jaladera en x={h[0]:.3f} y={h[1]:+.3f} z={h[2]:+.3f} m, "
+                   f"pitch {pitch:.0f}° yaw {yaw:.0f}°")
+        pc = self.kin.pelvis_to_cam(h)
+        ok, note = self.confirm(summary, annotate(rgb, [(*project(pc, K), "jaladera")] if pc[2] > 0.05 else []))
+        if not ok:
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+        self.log(summary)
+        self._hand(side, HAND_HOOK, 0.6)
+        self._play(side, segs)
+        self.last_grasp[side] = "arriba"
+        _, grip, _ = self.set_hand_to(side, HAND_CLOSE, name, fixed=True)
+        if grip["held"] != name:
+            self._hand(side, HAND_HOOK, 0.6)
+            try:      # back up to the approach point, so the next try starts clear of the handle
+                self._pts_now[side] = self._fingers_at(side, HAND_HOOK)
+                back, _ = self._plan(side, [("line", h + [0, 0, HANDLE_ABOVE])], scene=scene,
+                                     orientations=[(pitch, yaw)], grasp="arriba")
+                self._play(side, back)
+            except MotionError:
+                pass
+            finally:
+                self._pts_now[side] = None
+            raise MotionError("no_contact", f"los dedos de la mano {side} cerraron sin tocar la jaladera en "
+                                            f"x={h[0]:.3f} y={h[1]:+.3f} z={h[2]:+.3f}; la mano quedó arriba de ella")
+        self.held[side].update(pitch=pitch, yaw=yaw)
+        data = dict(hand=side, handle=obj["handle"], pitch=pitch, yaw=yaw, held=name)
+        return (f"La mano {side} sostiene la jaladera '{name}' (x={h[0]:.3f} y={h[1]:+.3f} z={h[2]:+.3f} m, "
+                f"pitch {pitch:.0f}° yaw {yaw:.0f}°). Muévela con pull_until o push_until."), data, [self.look()]
+
+    def _move_handle(self, side, distance, direction):
+        """Move a held handle `distance` m along x (direction -1 pulls toward the robot, +1 pushes), in straight
+        segments of up to HANDLE_STEP. A refused segment is retried with nearby wrist orientations, then
+        shorter. Stops when the hand lets go or no segment of 1 cm works."""
+        held = self.held[side]
+        if not held or not held.get("fixed"):
+            raise MotionError("not_holding_handle", f"la mano {side} no sostiene una jaladera; usa grasp_handle")
+        sl = slice(0, 7) if side == "left" else slice(7, 14)
+        start = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+        pitch, yaw = held.get("pitch", 0.0), held.get("yaw", 0.0)
+        moved, stop, last = 0.0, None, None
+        for _ in range(4 * int(np.ceil(distance / HANDLE_STEP)) + 4):      # each pass advances or stops
+            if distance - moved <= 0.002 or stop is not None:
+                break
+            here = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+            left = distance - moved
+            step, shortest, done = min(HANDLE_STEP, left), min(0.01, left), False
+            while step >= shortest and not done:
+                target = here + [direction * step, 0, 0]
+                for dp, dyw in HANDLE_TURNS:
+                    try:
+                        _, d, _ = self._pull(side, target, held["grasp"] or "arriba", pitch + dp, yaw + dyw,
+                                             "line", HANDLE_CLEAR)
+                    except MotionError as e:
+                        last = e
+                        continue
+                    pitch, yaw, done = pitch + dp, yaw + dyw, True
+                    advance = abs(d["reached"][0] - here[0])
+                    moved += advance
+                    if not d["holding"]:
+                        stop = "la mano se soltó de la jaladera"
+                    elif advance < 0.001:     # the plan is within IK tolerance, but the arm is at its reach limit
+                        stop = "la mano ya no avanza (límite de alcance)"
+                    break
+                if not done:
+                    step /= 2
+            if not done:
+                stop = f"ya no alcanza un tramo de 1 cm más ({last.reason if last else 'sin plan'})"
+        if self.held[side]:
+            self.held[side].update(pitch=pitch, yaw=yaw)
+        verb = "Jalé" if direction < 0 else "Empujé"
+        end = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+        data = dict(hand=side, requested_m=distance, moved_m=moved, holding=bool(self.held[side]), reached=end,
+                    stopped=stop)
+        return (f"{verb} la jaladera {moved*100:.1f} cm de {distance*100:.1f} cm pedidos con la mano {side}."
+                + (f" Me detuve: {stop}." if stop else "")
+                + ("" if self.held[side] else " La mano ya no sostiene la jaladera.")), data, [self.look()]
+
+    def pull_until(self, side, distance):
+        return self._move_handle(side, distance, -1.0)
+
+    def push_until(self, side, distance):
+        return self._move_handle(side, distance, +1.0)
 
     def status(self):
         def s(side):

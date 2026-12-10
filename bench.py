@@ -43,8 +43,8 @@ TASKS = {
         "compílalo como la skill open_drawer. Al final el cajón queda abierto al menos 17 cm, para que quepan "
         "vasos adentro, y las dos manos quedan libres. La escena de la tarea es cajon. Sigue AGENTS.md.")),
     "close_drawer": dict(scene="cajon_abierto", prompt=(
-        "Enséñale al robot a cerrar el cajón abierto del mueble que está sobre la mesa, empujándolo con su "
-        "jaladera, y compílalo como la skill close_drawer. Al final el cajón queda cerrado (abierto menos de "
+        "Enséñale al robot a cerrar el cajón abierto del mueble que está sobre la mesa, y compílalo como la "
+        "skill close_drawer. Al final el cajón queda cerrado (abierto menos de "
         "2 cm) y las dos manos quedan libres. La escena de la tarea es cajon_abierto. Sigue AGENTS.md.")),
     # A whole task, not a skill: the agent decides what to compile (AGENTS.md, "Do a task").
     "store_cups": dict(scene="cajon", kind="task", prompt=(

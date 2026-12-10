@@ -4,7 +4,8 @@ Terms as this project uses them. Use these words in code, issues and docs.
 
 - Robot service: `robot_service.py`, the one process that commands the robot and owns the safety limits.
 - Tool: one call that the robot service accepts, such as `pick` or `move_tcp`. High-level tools (`look`,
-  `inspect_point`, `find_objects`, `pick`, `place`, `home`, `status`) plan the motion themselves. Low-level tools
+  `inspect_point`, `find_objects`, `pick`, `place`, `home`, `status`, `grasp_handle`, `pull_until`,
+  `push_until`) plan the motion themselves. Low-level tools
   (`joint_state`, `depth`, `move_tcp`, `set_hand`) give direct control, with the same checks. Each tool is
   declared once, in `tool_catalog()` in `robot_service.py`.
 - Tool result: what every tool returns. `text` is Spanish for agents, `data` holds the same facts as JSON values

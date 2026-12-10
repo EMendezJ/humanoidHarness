@@ -70,8 +70,9 @@ python selftest_service.py --seeds 1     # same through the service, plus stop, 
 A change to `skill_library.py` or to the `run_skill`, `confirm_run` or `ask_operator` tools is done when
 `python selftest_trust.py` passes (10/10): trust states from confirmed runs, with no simulator truth.
 
-A change to drawer handling (handles, `fixed` holds, `place_at`, the `cajon` scene) is done when
-`python selftest_drawer.py` passes. A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).
+A change to drawer handling (handles, `fixed` holds, `grasp_handle`, `pull_until`, `push_until`, `place_at`,
+the `cajon` scene) is done when `python selftest_drawer.py` and
+`python selftest_drawer.py --tools --seed-start 100` pass. A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).
 
 Other tests: `selftest_errors.py` (calibration error tolerance), `selftest_dds.py` and
 `selftest_service.py --backend fake` (real-robot code against `fake_g1.py` over DDS).

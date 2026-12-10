@@ -46,7 +46,7 @@ import numpy as np
 import zmq
 
 from kinematics import G1Kinematics
-from motion import Motion, MotionError, OperatorRejected, Stopped, GRASPS, WORKSPACE, annotate
+from motion import Motion, MotionError, OperatorRejected, Stopped, GRASPS, WORKSPACE, HAND_HOOK, annotate
 from hand_model import OPEN as HAND_OPEN, CLOSED as HAND_CLOSED
 import skill_library
 
@@ -54,8 +54,7 @@ DEFAULT_PORT = 55620
 SPEED_CAP = {"sim": 2.0, "fake": 1.0, "real": 1.0}   # rad/s; real = robot_real.MAX_TARGET_SPEED
 SPEED_DEFAULT = {"sim": 1.0, "fake": 0.4, "real": 0.4}
 IMG_W, IMG_H = 640, 480
-HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED,
-                "hook": np.array([0.0, 0.0, 0.6, 0.6, 0.6, 0.6])}   # fingers half bent, thumb out: for handles
+HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED, "hook": HAND_HOOK}   # hook: fingers half bent, for handles
 
 
 class ToolError(Exception):
@@ -145,6 +144,18 @@ def _move_tcp(h, a):
     p = [float(a["x"]), float(a["y"]), float(a["z"])]
     return h.motion.move_tcp(h.one_hand(a["hand"]), p, a["grasp"], float(a["pitch"]), float(a["yaw"]), a["mode"],
                              float(a["clear_radius"]))
+
+
+def _grasp_handle(h, a):
+    return h.motion.grasp_handle(a["hand"], a.get("x"), a.get("y"), a["object"])
+
+
+def _pull_until(h, a):
+    return h.motion.pull_until(h.holding_hand(a["hand"]), float(a["distance"]))
+
+
+def _push_until(h, a):
+    return h.motion.push_until(h.holding_hand(a["hand"]), float(a["distance"]))
 
 
 def _set_hand(h, a):
@@ -425,6 +436,31 @@ def tool_catalog(arms):
              {"x": coord("x", "Adelante"), "y": coord("y", "Lateral (+ = izquierda)"),
               "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
              ("x", "y"), _place_at, moves=True, grid=True),
+        Tool("grasp_handle", "high",
+             "Toma la jaladera de un mueble (cajón o puerta) que ve find_objects: planea la mano en gancho desde "
+             "arriba, con la primera orientación de la muñeca que la alcanza sin chocar, cierra los dedos y revisa "
+             "el contacto. Si hay varias jaladeras, x, y es el píxel de la que quieres. Después muévela con "
+             "pull_until o push_until, y suéltala con set_hand open.",
+             {"x": {"type": "integer", "minimum": 0, "maximum": 639,
+                    "description": "Columna del píxel de la jaladera (solo si hay varias)"},
+              "y": {"type": "integer", "minimum": 0, "maximum": 479,
+                    "description": "Fila del píxel de la jaladera (solo si hay varias)"},
+              "hand": {**hand, "description": "Mano que la toma (auto = la del lado de la jaladera)."},
+              "object": {**obj, "default": "jaladera", "description": "Nombre de la jaladera"}},
+             (), _grasp_handle, moves=True, grid=True),
+        Tool("pull_until", "high",
+             "Jala hacia el robot la jaladera que sostiene una mano, 'distance' metros en línea recta (un cajón), "
+             "en tramos. "
+             "Si un tramo no se puede, prueba otros giros de muñeca y tramos más cortos. Se detiene si la mano se "
+             "suelta o ya no alcanza. Dice cuánto jaló.",
+             {"distance": {"type": "number", "minimum": 0.005, "maximum": 0.30, "description": "Metros a jalar"},
+              "hand": {**hand, "description": "Mano que sostiene la jaladera (auto = la que la sostenga)."}},
+             ("distance",), _pull_until, moves=True, grid=True),
+        Tool("push_until", "high",
+             "Como pull_until, pero empuja la jaladera alejándola del robot (para cerrar un cajón).",
+             {"distance": {"type": "number", "minimum": 0.005, "maximum": 0.30, "description": "Metros a empujar"},
+              "hand": {**hand, "description": "Mano que sostiene la jaladera (auto = la que la sostenga)."}},
+             ("distance",), _push_until, moves=True, grid=True),
         Tool("home", "high",
              "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista de la cámara).",
              {}, (), _home, moves=True, grid=True),
@@ -631,6 +667,16 @@ class ToolHost:
         if tool.grid:
             images = [annotate(i) if i.shape[:2] == (IMG_H, IMG_W) else i for i in images]
         return ToolResult(text, data, list(images))
+
+    def holding_hand(self, side):
+        """pull_until and push_until: auto is the hand that holds a fixed handle."""
+        if side != "auto":
+            return side
+        holding = [s_ for s_ in self.arms if (self.motion.held[s_] or {}).get("fixed")]
+        if len(holding) != 1:
+            raise ToolError("bad_request", "ninguna mano sostiene una jaladera" if not holding else
+                            "las dos manos sostienen una jaladera: 'hand' debe ser left o right")
+        return holding[0]
 
     def one_hand(self, side):
         """Low-level tools name one hand; auto is allowed only when one arm can move."""
