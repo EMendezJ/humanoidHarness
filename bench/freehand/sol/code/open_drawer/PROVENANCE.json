@@ -1,0 +1,10 @@
+{
+ "harness": "freehand",
+ "model_id": "gpt-6.2-sol",
+ "trial": "runs/bench/freehand/sol/open_drawer/20261209_153524",
+ "cost_usd": 0.192721,
+ "turns": 35,
+ "wall_s": 173.6,
+ "hidden_ok": 3,
+ "hidden_runs": 3
+}

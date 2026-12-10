@@ -2,7 +2,8 @@
 
 Use this when a person asks you to teach the robot a task, or to turn a task into a skill. You explore the task
 in sim through the robot tools, then you write a controller: plain Python that repeats the task with no AI. The
-result is a verified skill in `code/<task>/`. See ADR-0003 for why.
+result is a skill in `code/<task>/`. A skill is a cache: it earns trust from runs that an agent confirmed, and it
+loses trust when it fails. See ADR-0003 and ADR-0006 for why.
 
 You need the MCP robot tools (`robot_mcp.py`) connected to a sim service, and a shell in the dev container
 (`CLAUDE.md`, "Run and test"). If the service is not running, ask the person to start it:
@@ -20,8 +21,8 @@ Write `code/<task>/TASK.md`. Start it with a line `Goal: ...` (one sentence) and
 example the object color and its default). Agents see these two lines in the `run_skill` tool. Then write what
 must be true at the start, and the success test.
 
-Done when: the success test is a fact a tool or the simulator can show, such as "the right hand holds the can
-and the can is 5 cm higher than at the start".
+Done when: the success test is a fact a tool can show, such as "`status` reports that the right hand holds the
+can".
 
 ## 2. Explore
 
@@ -45,9 +46,10 @@ from run_skill import SkillFailed
 
 def main(ctx, color="verde"):          # arguments from TASK.md, with defaults
     objs = [o for o in ctx.objects(color) if o["match"]]
-    if not objs:
-        raise SkillFailed(f"no hay objeto {color}")
+    ctx.step("encontrar lata", bool(objs), {"found": len(objs)}, f"no hay objeto {color}")
     ...                                 # ctx.call("pick", x=..., y=..., hand=..., object=...)
+    held = ctx.call("status").data["hands"][hand]["held"]
+    ctx.step("agarrar", bool(held), {"held": held}, "la mano no sostiene la lata")
     return {"hand": hand}               # JSON values: what the skill did
 
 
@@ -60,15 +62,19 @@ Rules for a controller:
 - Call the robot only through `ctx.call(tool, **args)` and `ctx.objects(text)`. Read facts from `.data`, never
   from `.text`.
 - Choose objects from `find_objects` data. Fixed pixels and fixed coordinates break when an object moves.
-- After the last motion, test the success condition with a tool (for example `status`) and raise
-  `SkillFailed` when it is false.
+- End each step with `ctx.step(name, ok, measured, why)`: `ok` from what a tool measured, `measured` those
+  values, `why` the failure in Spanish. A step that is not ok ends the run. These are the skill's own checks.
+- Start each step with a start check: when a tool shows that the step is already done, call
+  `ctx.step(name, True, measured, "ya estaba hecho")` and skip its motion. Nothing resets a real scene, so a
+  skill can start anywhere (ADR-0007).
 - A refusal raises `ToolError` with `.reason` (`motion.REASONS`). Handle the reasons that exploring showed,
   for example try the other grasp after `hand_clearance`. Let any other error end the run.
-- `check()` runs only in sim, as an independent test of success. It never changes what `main` does.
+- `check()` runs only in sim, as an independent test of success for `run_skill.py --verify` and the
+  benchmark. It never changes what `main` does, and it never changes the trust state.
 
 Done when: `controller.py` has `main` and `check`, and it holds no pixel or coordinate number.
 
-## 4. Verify
+## 4. Test in sim
 
 Run, in the dev container:
 
@@ -82,6 +88,17 @@ change to `controller.py` starts the count from zero.
 
 Add `--record` to the last run of that command, so the result goes to `docs/measurements.csv`.
 
-Done when: the command prints "verificada" and every run is OK. Then tell the person the skill name, the runs,
-and what the controller does not handle. Agents can call the skill with the `run_skill` tool after the robot
-service restarts, because the service reads the verified skills when it starts.
+Done when: the command prints "verificada" and every run is OK.
+
+## 5. Earn trust
+
+Ask the person to restart the robot service, because it reads the skill list when it starts. Then, twice:
+call the `run_skill` tool, review the image of each step, check every condition of the task in a fresh `look`,
+and call `confirm_run` with the `run_id` and your verdict. Between runs, ask the person to put the scene back,
+or call `ask_operator` on the real robot.
+
+Done when: `python run_skill.py --status` shows the skill `trusted`. Then tell the person the skill name, the
+runs, and what the controller does not handle.
+
+On the real robot the same loop holds with no simulator: a `trusted` skill becomes `broken` when a run fails,
+and the agent repairs it (ADR-0006).

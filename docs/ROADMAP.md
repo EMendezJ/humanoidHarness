@@ -9,9 +9,9 @@ Updated: 2026-12-09.
 
 The project is complete when the robot does a laundry task that mixes the two kinds of steps:
 
-1. A verified skill opens the machine door.
+1. A trusted skill opens the machine door.
 2. The agent moves the clothes from a basket into the machine, one item at a time, looking at the camera.
-3. A verified skill closes the door and presses the start button.
+3. A trusted skill closes the door and presses the start button.
 
 This tests the core claim: compiled skills handle the steps that never change, the agent handles the steps
 that change every time, and the agent calls skills as tools inside one task.
@@ -112,6 +112,51 @@ call (`selftest_service.py`: 5 checks). Claude Code put the can in the tray with
 when they hold several calls. Still open: a skill of more than one step, and a new skill appears only after a
 service restart.
 
+### Drawer test: first multi-step skill task (about 2 days)
+
+The owner's first test of the skills idea. The flow: `run_skill open_drawer` (no AI), then the agent picks
+each cup and puts it in the drawer (`find_objects`, `pick`, `place_at`; the cups move between runs), then
+`run_skill close_drawer` (no AI). A drawer on a rail comes first, because a failure then points at the robot
+service, not at the agent. A door on a hinge comes second: there Claude Code must find the arc itself, with
+straight `move_tcp` steps.
+
+Built so far, all in sim:
+
+- Scenes `cajon` (a 28 cm wide unit on the table, its drawer slides 20 cm toward the robot, two 7 cm cups)
+  and `puerta` (a cabinet whose door swings open on its left hinge). The part follows a hand that holds its
+  handle; cups in the drawer move with it.
+- `find_objects` reports a furniture handle: points 1.2 to 5 cm in front of the frontmost vertical face, at
+  most 15 cm long. Error 0.7 to 1.4 cm, also with 8 px of depth error; no false handles in the other scenes.
+- `set_hand` with `hook` and `fixed`, and `move_tcp` that pulls a held handle in straight lines.
+- `move_tcp` checks clearance with the fingers as they are, `pick` approaches small objects with the fingers
+  half open, and `place` lets go half open (`motion.HAND_RELEASE`): the open Revo2 is ~16 cm long, which does
+  not fit in an open drawer. CALIBRATE both shapes on the real hand.
+- `place_at`: place with the destination in meters, for a spot that the camera cannot point at well.
+- `selftest_drawer.py`: the whole task with fixed logic, 3 seeds, 8 px of depth error.
+
+The working parameters (approach, wrist angle, pull length, cup spots) live only in `selftest_drawer.py`. Keep
+them out of every document an agent reads: finding them is the agent's task in the benchmark (`docs/BENCHMARK.md`).
+
+Next: Claude Code compiles `open_drawer` and `close_drawer`, then runs the whole task through `run_skill`.
+Then the door.
+
+### Skill trust and real-robot exploration (about 2 days)
+
+Comes before more benchmarks between models. The design is in `docs/adr/0005` to `0008`: the robot works with
+nobody watching, a skill is a cache trusted by its run history, nothing resets the scene, and agents can
+explore on the real G1 with an operator present.
+
+Build: a run log and trust state per skill (`new`, `trusted`, `broken`), step-by-step watching for `new`
+skills, the agent's final check of the task in fresh images, a start check in each skill step, and the
+`ask_operator` tool. Then rewrite `sandbox/AGENTS.md` and `docs/agents/compile-skill.md` to match.
+
+Built so far: all of the above, tested by `selftest_trust.py` with a scripted agent (10/10, no API). Not run yet
+with a model agent, and not on the real G1.
+
+Done when: in sim, a skill goes from `new` to `trusted` after 2 unassisted successes, goes to `broken` when its
+own result disagrees with the final check, and is repaired by the agent. All of it with no access to the
+simulation's true state.
+
 ### 3.4 FreeHand in a container (about half a day)
 
 Issue #3.
@@ -121,6 +166,9 @@ to the operator folder.
 
 Done when: FreeHand does the can pick in sim through the service.
 
+Built so far: the FreeHand 0.1.5 sandbox image and its runner in `bench.py`. FreeHand reaches the robot tools
+through `freehand mcp call`, tested without a model call. Not run with a model yet.
+
 ### 3.5 Comparison in sim (about 1 day)
 
 Issue #4, blocked by #2 and #3.
@@ -129,6 +177,11 @@ Compare `agent.py` with Fable, Claude Code through MCP, FreeHand, and compiled c
 model where possible, several runs each. Measure success rate, cost per task, time per task and how often the
 operator must step in. Nobody has reproduced the published RAX or FreeHand numbers, so this comparison is the
 only evidence for this robot.
+
+Built so far: the skill sandbox and `bench.py` (`docs/BENCHMARK.md`). Each trial runs one agent in its own
+container, with only the robot tools and its workspace, and tests its skill on hidden seeds. Tasks:
+`open_drawer` (scene `cajon`) and `close_drawer` (scene `cajon_abierto`). Matrix: Claude Code with Opus
+and Fable; FreeHand with Opus, Fable, GPT-6.2 Astra and GPT-6.2 Sol.
 
 Done when: a results table with at least 8 runs per system and scene, written into this file.
 

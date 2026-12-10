@@ -14,9 +14,11 @@ opposite directions:
 - Steps that are the same every time (open a door, press a button) need a deterministic program: same result
   every run, no AI cost per run.
 
-The project answer: the agent explores a new task once, then compiles the steps that worked into a verified
-skill (a plain Python controller). Later runs call the skill and use the agent only for the changing steps.
-The final proof is a table-top laundry task. See `docs/ROADMAP.md`.
+The project answer: the agent explores a new task once, then compiles the steps that worked into a skill (a
+plain Python controller). Later runs call the skill and use the agent only for the changing steps. The agent
+decides by itself when to compile, and the robot gets cheaper with each repetition. The design assumes that
+nobody watches a run (`docs/adr/0005`). A skill is a cache: it earns trust from its run history and loses it
+when it fails (`docs/adr/0006`). The final proof is a table-top laundry task. See `docs/ROADMAP.md`.
 
 ## Architecture: three layers
 
@@ -41,8 +43,9 @@ in `docs/adr/`.
   with that `reason`. Code reads the reason, never the Spanish text.
 - Safety limits (`WORKSPACE`, `SPEED_CAP`, `HAND_CLEARANCE`, the operator switch) change only with a human's
   explicit decision. Propose the change and wait.
-- Agents run `--backend sim` or `--backend fake`. `--backend real` runs only when a human operator starts it in
-  the lab, with the G1 on the crane and the R3 remote in hand.
+- Agents run `--backend sim` or `--backend fake`, or use a `--backend real` service that a human operator
+  started in the lab, with the G1 on the crane, the R3 remote in hand and the operator present. Agents never
+  start `--backend real` themselves (`docs/adr/0008`).
 - Messages that the robot returns to an agent are in Spanish. Code comments, commit messages and these docs
   are in English. The README is in Spanish.
 - `main` is the stable branch. Work happens on a branch and is merged after both people agree.
@@ -64,7 +67,11 @@ python selftest_sim.py --seeds 1         # oracle pick and place, no API: 12/12
 python selftest_service.py --seeds 1     # same through the service, plus stop, switch, low-level tools and run_skill: 24/24
 ```
 
-A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).
+A change to `skill_library.py` or to the `run_skill`, `confirm_run` or `ask_operator` tools is done when
+`python selftest_trust.py` passes (10/10): trust states from confirmed runs, with no simulator truth.
+
+A change to drawer handling (handles, `fixed` holds, `place_at`, the `cajon` scene) is done when
+`python selftest_drawer.py` passes. A change to `find_objects` is done when `python selftest_find.py` passes (all OK, error under 2 cm; add `--seg-host 127.0.0.1` when `segment.py serve` runs).
 
 Other tests: `selftest_errors.py` (calibration error tolerance), `selftest_dds.py` and
 `selftest_service.py --backend fake` (real-robot code against `fake_g1.py` over DDS).
@@ -79,6 +86,9 @@ benchmark), add a row to `docs/measurements.csv` with `measurements.py`. See `do
 When a person asks you to teach the robot a task or make it a skill, follow `docs/agents/compile-skill.md`.
 Skills live in `code/<task>/`, exploration notes in `memory/<task>.md`, and `python run_skill.py --status`
 lists them.
+
+To measure how well an agent compiles skills, run `bench.py` (`docs/BENCHMARK.md`). Keep the working drawer
+parameters out of every file under `sandbox/` and in the task prompts: the agents must find them.
 
 ## Agent skills
 

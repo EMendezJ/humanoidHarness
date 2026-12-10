@@ -13,6 +13,12 @@ from kinematics import deproject, project, TCP_OFFSET
 from collision import SelfCollision
 from hand_model import revo2, OPEN as HAND_OPEN, PRESHAPE as HAND_PRESHAPE, CLOSED as HAND_CLOSE
 
+# place lets go with the fingers half open (the hand is ~12 cm long instead of ~16 cm fully open, so it fits in an
+# open drawer); the hand opens fully at the ready pose. CALIBRATE on the real hand: the object must fall free.
+HAND_RELEASE = np.array([0.75, 0.6, 0.35, 0.35, 0.35, 0.35])
+SMALL_OBJECT_RADIUS = 0.04    # pick approaches objects up to this radius with the HAND_RELEASE shape (CALIBRATE: the
+                              # real fingers at that shape must clear an 8 cm wide object; depth widens objects ~1 cm)
+
 # Top-down grasp: palm facing down, the hand comes straight down over the object and the fingers and
 # thumb close around its upper part. Orientations tried in order: (finger tilt below horizontal, wrist yaw
 # toward the body midline). Turning the fingers toward the midline lets the elbow stay out.
@@ -65,9 +71,12 @@ REASONS = COLLISION_REASONS + (
     "too_low_for_side",     # side grasp on an object under ~8 cm
     "object_moved",         # the object moved since the camera saw it
     "no_depth",             # no depth data where it is needed
+    "no_operator",          # ask_operator: the service runs with no operator
+    "operator_timeout",     # ask_operator: the operator did not answer in time
     "pixel_outside",        # the pixel is outside the image
     "ready_unreachable",    # the ready pose has no IK solution (start-up)
     "skill_failed",         # a compiled skill ran but its own success test failed (run_skill)
+    "holding_handle",       # the hand holds a fixed handle: only straight moves, no pick, place or home
 )
 
 
@@ -170,6 +179,9 @@ class Motion:
         self.rest_contacts = self.collision.contacts(robot.arm_q())
         # Revo2 surface points (open and closed) in the TCP frame, for clearance checks.
         self.hand_pts = {side: revo2(side).clearance_points() - TCP_OFFSET[side] for side in ("left", "right")}
+        self._revo2 = {side: revo2(side) for side in ("left", "right")}
+        self._finger_pts = {}           # (side, rounded command) -> hand surface points, TCP frame
+        self._pts_now = {"left": None, "right": None}   # set while planning a motion with fixed fingers
         self.ready_q = {}
         for side, p in READY_TCP.items():
             q, err, _ = kin.ik(side, pin.SE3(np.eye(3), np.array(p)), [np.zeros(7)])
@@ -362,6 +374,32 @@ class Motion:
         z0 = edges[np.argmax(hist)] + 0.0025
         return float(np.median(z[np.abs(z - z0) < 0.01]))
 
+    def _handle(self, pts, support):
+        """A handle on the face of a piece of furniture that looks at the robot: a few points standing 1.2 to 5 cm
+        in front of a flat vertical face at least 10 cm wide. Returns {position, axis, length_m} or None.
+        Cylinders and boxes smaller than furniture have no such face."""
+        if np.ptp(pts[:, 1]) < 0.10 or np.ptp(pts[:, 2]) < 0.06:
+            return None
+        x = pts[:, 0]
+        face = None
+        for x0 in np.arange(x.min(), x.max(), 0.005):       # the frontmost vertical plane: 4 cm tall, 8 cm wide
+            on = np.abs(x - (x0 + 0.0025)) < 0.004
+            if on.sum() >= 40 and np.ptp(pts[on, 2]) >= 0.04 and np.ptp(pts[on, 1]) >= 0.08:
+                face = x0 + 0.0025
+                break
+        if face is None:
+            return None
+        h = pts[(x < face - 0.012) & (x > face - 0.05) & (pts[:, 2] > support + 0.02)]
+        if len(h) < 12:
+            return None
+        lo, hi = np.percentile(h, 5, axis=0), np.percentile(h, 95, axis=0)
+        horizontal = (hi[1] - lo[1]) >= (hi[2] - lo[2])
+        if max(hi[1] - lo[1], hi[2] - lo[2]) > 0.15:       # the edge of something wide (an open drawer), not a handle
+            return None
+        center = np.median(h, axis=0)
+        return dict(position=center, axis="y" if horizontal else "z",
+                    length_m=float((hi[1] - lo[1]) if horizontal else (hi[2] - lo[2])), face_x=float(face))
+
     @staticmethod
     def _color_name(rgb_mean):
         hsv = cv2.cvtColor(np.uint8([[np.clip(rgb_mean, 0, 255)]]), cv2.COLOR_RGB2HSV)[0, 0]
@@ -416,7 +454,7 @@ class Motion:
                         mask, geom, source = sam, sam_geom, "sam2"
             if geom is None:
                 continue
-            found.append(dict(pixel=(u, v), mask=mask, geom=geom, source=source))
+            found.append(dict(pixel=(u, v), mask=mask, geom=geom, source=source, pts=pts[sel]))
         found.sort(key=lambda o: o["pixel"][0])
         return found, support
 
@@ -443,7 +481,25 @@ class Motion:
 
     def _hand_points(self, side, q7):
         T = self.kin.fk(side, q7)
-        return (T.rotation @ self.hand_pts[side].T).T + T.translation
+        pts = self.hand_pts[side] if self._pts_now[side] is None else self._pts_now[side]
+        return (T.rotation @ pts.T).T + T.translation
+
+    def _shape_points(self, side, cmd):
+        """Hand surface (TCP frame) for a motion that starts with the fingers at cmd and ends closed."""
+        key = (side, "shape", tuple(np.round(cmd, 2)))
+        if key not in self._finger_pts:
+            self._finger_pts[key] = np.concatenate([self._revo2[side].surface_points(cmd, 75),
+                                                    self._revo2[side].surface_points(HAND_CLOSE, 75)]) - TCP_OFFSET[side]
+        return self._finger_pts[key]
+
+    def _fingers_as_they_are(self, side):
+        """Hand surface for the fingers' current command (move_tcp never moves them), instead of the open and
+        closed hand together. A hooked or closed hand then fits in front of a handle."""
+        cmd = np.round(np.asarray(self.robot.hand_state(side), float), 2)
+        key = (side, tuple(cmd))
+        if key not in self._finger_pts:
+            self._finger_pts[key] = self._revo2[side].surface_points(np.maximum(cmd, 0.0), 150) - TCP_OFFSET[side]
+        return self._finger_pts[key]
 
     def _check(self, side, q14_start, segs, scene, carry=False, below=0.0, static=False):
         """Sample the joint-space motion; raise if the robot hits itself, if the hand gets within
@@ -680,18 +736,26 @@ class Motion:
             height = g["top"] - support
             grasp_p = np.array([g["center"][0], g["center"][1], max(g["top"], support + MIN_GRASP_H)])
             reach = self.reach(grasp_p)
+            handle = self._handle(o["pts"], support)
+            if handle is not None:
+                hc = self.kin.pelvis_to_cam(handle["position"])
+                handle["pixel"] = [int(round(c)) for c in project(hc, K)] if hc[2] > 0.05 else None
             objects.append(dict(
                 id=n, pixel=list(o["pixel"]), bbox=box, area_px=int(mask.sum()), source=o["source"],
                 position=[g["center"][0], g["center"][1], support + height / 2], top_z=g["top"],
                 height_m=height, width_m=2 * g["radius"], color=name, color_rgb=[int(c) for c in color],
-                match=name in words, reachable={side: err < POS_TOL for side, err in reach.items()}))
+                match=name in words, reachable={side: err < POS_TOL for side, err in reach.items()}, handle=handle))
             cv2.rectangle(img, tuple(box[:2]), tuple(box[2:]), (255, 0, 255), 1)
             cv2.putText(img, str(n), (box[0], max(12, box[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (255, 0, 255), 1, cv2.LINE_AA)
             lines.append(f"{n}. {name}{' (coincide)' if name in words else ''}: píxel ({o['pixel'][0]}, "
                          f"{o['pixel'][1]}), adelante {g['center'][0]:.3f} m, lateral {g['center'][1]:+.3f} m, "
                          f"~{height * 100:.0f} cm de alto y ~{2 * g['radius'] * 100:.0f} cm de ancho, "
-                         f"alcanzable con mano {self._reach_text(reach)}.")
+                         f"alcanzable con mano {self._reach_text(reach)}."
+                         + ("" if handle is None else
+                            f" Tiene una jaladera {'horizontal' if handle['axis'] == 'y' else 'vertical'} de "
+                            f"~{handle['length_m'] * 100:.0f} cm en x={handle['position'][0]:.3f} "
+                            f"y={handle['position'][1]:+.3f} z={handle['position'][2]:+.3f} m."))
         seconds = time.time() - t0
         head = (f"{len(objects)} objeto(s) sobre la mesa (apoyo a {support:+.3f} m), de izquierda a derecha en "
                 f"la imagen" if objects else f"No veo objetos sobre la mesa (apoyo a {support:+.3f} m)")
@@ -727,16 +791,26 @@ class Motion:
             heights = np.arange(gz0, max(gz0, top - 0.015) + 1e-6, 0.01)
         scene = self._scene(depth, K, target=c, support=support, r=max(0.06, radius + 0.025))
         first_err, plan = None, None
-        for gz in heights:
-            for extra in TRAVEL_EXTRA:
-                grasp = np.array([c[0], c[1], gz])
-                try:
-                    plan = self._plan(side, [("free", grasp + [0, 0, extra]), ("line", grasp),
-                                             ("line", grasp + [0, 0, extra])],
-                                      scene=scene, carry=[False, False, True], below=gz - support, grasp=mode)
-                    break
-                except MotionError as e:
-                    first_err = first_err or e
+        # A small object is approached with the fingers half open (~8 cm wide hand instead of ~15 cm), which
+        # fits next to walls and other objects; the fully open hand is the fallback.
+        preshapes = ([HAND_RELEASE] if radius <= SMALL_OBJECT_RADIUS else []) + [HAND_PRESHAPE]
+        for preshape in preshapes:
+            self._pts_now[side] = self._shape_points(side, preshape)
+            try:
+                for gz in heights:
+                    for extra in TRAVEL_EXTRA:
+                        grasp = np.array([c[0], c[1], gz])
+                        try:
+                            plan = self._plan(side, [("free", grasp + [0, 0, extra]), ("line", grasp),
+                                                     ("line", grasp + [0, 0, extra])],
+                                              scene=scene, carry=[False, False, True], below=gz - support, grasp=mode)
+                            break
+                        except MotionError as e:
+                            first_err = first_err or e
+                    if plan:
+                        break
+            finally:
+                self._pts_now[side] = None
             if plan:
                 break
         if plan is None:
@@ -757,7 +831,7 @@ class Motion:
         if not ok:
             raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
         self.log(summary)
-        self._hand(side, HAND_PRESHAPE, 0.5)
+        self._hand(side, preshape, 0.5)
         self._play(side, segs[:1])                      # to the pre-grasp, above the object
 
         # Look again from the pre-grasp and correct the target (HomeBody: re-observe before contact).
@@ -777,9 +851,13 @@ class Motion:
                         g2 = np.array([obj2["center"][0], obj2["center"][1], gz])
                         try:
                             scene2 = self._scene(depth2, K2, target=g2, support=support, r=max(0.06, radius + 0.025))
-                            segs2, _ = self._plan(side, [("line", g2), ("line", g2 + [0, 0, extra])],
-                                                  scene=scene2, carry=[False, True], below=gz - support,
-                                                  orientations=[(pitch, yaw)], grasp=mode)
+                            self._pts_now[side] = self._shape_points(side, preshape)
+                            try:
+                                segs2, _ = self._plan(side, [("line", g2), ("line", g2 + [0, 0, extra])],
+                                                      scene=scene2, carry=[False, True], below=gz - support,
+                                                      orientations=[(pitch, yaw)], grasp=mode)
+                            finally:
+                                self._pts_now[side] = None
                             segs, grasp, corrected = segs[:1] + segs2, g2, float(shift)
                             note_fix = f" Corregí el objetivo {shift*100:.1f} cm al volver a verlo desde arriba."
                         except MotionError as e:
@@ -827,7 +905,22 @@ class Motion:
                     left_behind_points=left_behind, held=bool(held))
         return msg, data, [self.look()]
 
-    def place(self, u, v, hand="auto"):
+    def place_at(self, x, y, hand="auto"):
+        """place with the destination as a point on a surface (pelvis frame, m), e.g. from find_objects: the
+        surface height there is the top of the depth points within 2 cm of (x, y)."""
+        rgb, depth, K = self._frame()
+        if depth is None:
+            raise MotionError("no_depth", "place_at necesita la imagen de profundidad")
+        pts = self._without_arms(self._cloud(depth, K, step=2))
+        near = pts[np.hypot(pts[:, 0] - x, pts[:, 1] - y) < 0.02]
+        if len(near) < 5:
+            raise MotionError("no_depth", f"la cámara no ve la superficie en x={x:.3f} y={y:+.3f}")
+        p = np.array([x, y, float(np.percentile(near[:, 2], 80))])
+        pc = self.kin.pelvis_to_cam(p)
+        u, v = (int(round(c)) for c in project(pc, K))
+        return self.place(u, v, hand, point=p)
+
+    def place(self, u, v, hand="auto", point=None):
         if hand != "auto" and hand not in self.arms:
             raise MotionError("hand_locked", f"la mano {hand} está bloqueada en esta sesión")
         sides = [s for s in self.arms if self.held[s]] if hand == "auto" else [hand]
@@ -835,30 +928,33 @@ class Motion:
             raise MotionError("hand_empty", "ninguna mano tiene un objeto que soltar" if hand == "auto"
                              else f"la mano {hand} no sostiene nada")
         side = sides[0]
+        if self.held[side].get("fixed"):
+            raise MotionError("holding_handle", f"la mano {side} sostiene la jaladera '{self.held[side]['name']}', "
+                                                f"que no se puede dejar en otro lugar: ábrela con set_hand")
         rgb, depth, K = self._frame()
-        p, support, top, src = self.locate(u, v, depth, K)
+        if point is None:
+            p, support, top, src = self.locate(u, v, depth, K)
+        else:
+            p, src = np.asarray(point, float), "depth"
         # Lowest release height that gives a valid plan; the object drops at most 2 cm extra
         # (higher drops tip cans and cups over).
         below = self.held[side]["below"]
         rz0 = p[2] + below + PLACE_CLEARANCE
         scene = self._scene(depth, K)
-        first_err, plan = None, None
-        for rz in rz0 + np.arange(0.0, 0.021, 0.01):
-            for extra in TRAVEL_EXTRA:
-                target = np.array([p[0], p[1], rz])
-                try:
-                    plan = self._plan(side, [("free", target + [0, 0, extra]), ("line", target),
-                                             ("line", target + [0, 0, extra])],
-                                      scene=scene, carry=[True, True, False], below=below, end_ready=True,
-                                      grasp=self.held[side].get("grasp", "arriba"))
-                    break
-                except MotionError as e:
-                    first_err = first_err or e
-            if plan:
+        # The hand carries closed and lets go half open (shorter, fits in an open drawer) or, when that shape
+        # has no plan (its bent fingers reach lower beside the object), fully open.
+        first_err = None
+        for release in (HAND_RELEASE, HAND_OPEN):
+            self._pts_now[side] = self._shape_points(side, release)
+            try:
+                target, (segs, _) = self._place_plan(side, p, rz0, scene, below)
                 break
-        if plan is None:
+            except MotionError as e:
+                first_err = first_err or e
+            finally:
+                self._pts_now[side] = None
+        else:
             raise first_err
-        segs, _ = plan
         name = self.held[side]["name"]
         summary = (f"PLACE '{name}' con mano {side}: pixel ({u},{v}) -> soltar en "
                    f"x={target[0]:.3f} y={target[1]:+.3f} z={target[2]:+.3f} m (superficie {p[2]:+.3f}) [{src}]")
@@ -867,13 +963,29 @@ class Motion:
             raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
         self.log(summary)
         self._play(side, segs[:2])
-        self._hand(side, HAND_OPEN, 0.8)
+        self._hand(side, release, 0.8)
         self.held[side] = None
         self._play(side, segs[2:])
+        self._hand(side, HAND_OPEN, 0.3)
         data = dict(hand=side, object=name, pixel=[u, v], released_at=target, surface_z=p[2],
                     source="depth" if src == "depth" else "table_plane")
         return (f"Soltó '{name}' en x={target[0]:.3f} y={target[1]:+.3f} y volvió a la pose de espera.", data,
                 [self.look()])
+
+    def _place_plan(self, side, p, rz0, scene, below):
+        """(release point, plan): the lowest release height (up to 2 cm above rz0) and travel height that plan."""
+        first_err = None
+        for rz in rz0 + np.arange(0.0, 0.021, 0.01):
+            for extra in TRAVEL_EXTRA:
+                target = np.array([p[0], p[1], rz])
+                try:
+                    return target, self._plan(side, [("free", target + [0, 0, extra]), ("line", target),
+                                                     ("line", target + [0, 0, extra])],
+                                              scene=scene, carry=[True, True, False], below=below, end_ready=True,
+                                              grasp=self.held[side].get("grasp", "arriba"))
+                except MotionError as e:
+                    first_err = first_err or e
+        raise first_err
 
     def home(self):
         which = "ambos brazos" if len(self.arms) == 2 else f"brazo {self.arms[0]}"
@@ -881,6 +993,10 @@ class Motion:
                                 annotate(self.look()))
         if not ok:
             raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+        fixed = [s_ for s_ in self.arms if self.held[s_] and self.held[s_].get("fixed")]
+        if fixed:
+            raise MotionError("holding_handle", f"la mano {fixed[0]} sostiene la jaladera '{self.held[fixed[0]]['name']}': "
+                                                f"ábrela con set_hand antes de ir a la pose de espera")
         for side in self.arms:
             self._check(side, self.robot.arm_q(), [[self.ready_q[side]]], None)
             self._play(side, [[self.ready_q[side]]])
@@ -892,14 +1008,15 @@ class Motion:
     # Same checks as pick and place: every target goes through IK, the workspace box, the
     # self-collision model and the scene clearance from the current depth image, and waits for
     # the operator's confirmation when confirm is on.
-    def _support_near(self, depth, K, xy, r_in, r_out):
-        """Median height of the depth points in a ring around xy (pelvis frame): the surface there."""
+    def _support_near(self, depth, K, xy, r_in, r_out, pct=50):
+        """Height of the depth points in a ring around xy (pelvis frame), the pct percentile: the surface there.
+        A low pct finds the table under furniture and the objects on it."""
         pts = self._without_arms(self._cloud(depth, K))
         d = np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])
         ring = pts[(d > r_in) & (d < r_out)]
         if len(ring) < 20:
             raise MotionError("no_depth", f"la cámara no ve la superficie alrededor de x={xy[0]:.2f} y={xy[1]:+.2f}")
-        return float(np.median(ring[:, 2]))
+        return float(np.percentile(ring[:, 2], pct))
 
     def joint_state(self):
         q, cmd = self.robot.arm_q(), self.robot.arm_cmd()
@@ -936,18 +1053,24 @@ class Motion:
         p = np.asarray(p, float)
         if not self._in_workspace(p):
             raise MotionError("workspace", f"el punto {np.round(p, 3).tolist()} está fuera de la caja de seguridad {WORKSPACE}")
+        held = self.held[side]
+        if held and held.get("fixed"):
+            return self._pull(side, p, grasp, pitch, yaw, mode, clear_radius)
         rgb, depth, K = self._frame()
         if clear_radius > 0 and depth is not None:
-            support = self._support_near(depth, K, p, clear_radius + 0.02, clear_radius + 0.08)
+            support = self._support_near(depth, K, p, clear_radius + 0.02, clear_radius + 0.08, pct=10)
             scene = self._scene(depth, K, target=p, support=support, r=clear_radius)
         else:
             scene = self._scene(depth, K)
-        held = self.held[side]
         if held and held.get("grasp") and held["grasp"] != grasp:
             raise MotionError("grasp_mismatch", f"la mano {side} sostiene '{held['name']}' con agarre {held['grasp']}; "
                              f"usa ese agarre para no girar el objeto")
-        segs, _ = self._plan(side, [(mode, p)], scene=scene, carry=[bool(held)],
-                             below=held["below"] if held else 0.0, orientations=[(pitch, yaw)], grasp=grasp)
+        self._pts_now[side] = self._fingers_as_they_are(side)
+        try:
+            segs, _ = self._plan(side, [(mode, p)], scene=scene, carry=[bool(held)],
+                                 below=held["below"] if held else 0.0, orientations=[(pitch, yaw)], grasp=grasp)
+        finally:
+            self._pts_now[side] = None
         summary = (f"MOVE_TCP mano {side} ({mode}): x={p[0]:.3f} y={p[1]:+.3f} z={p[2]:+.3f} m, "
                    f"agarre {grasp} pitch {pitch:.0f}° yaw {yaw:.0f}°")
         marks = []
@@ -968,10 +1091,58 @@ class Motion:
         return (f"Mano {side} en x={reached[0]:.3f} y={reached[1]:+.3f} z={reached[2]:+.3f} m "
                 f"(a {error*100:.1f} cm del objetivo)."), data, [self.look()]
 
-    def set_hand_to(self, side, q6, name=None):
+    def _pull(self, side, p, grasp, pitch, yaw, mode, clear_radius):
+        """move_tcp while the hand holds a fixed handle: the part it belongs to (drawer, door) moves with the
+        hand. Straight lines only. The hand may go anywhere within clear_radius of its straight path (that is
+        the part being pulled); everything else, the table under the path included, keeps the clearance."""
+        if mode != "line":
+            raise MotionError("holding_handle", f"la mano {side} sostiene la jaladera '{self.held[side]['name']}': "
+                                                f"muévela solo con mode line, en tramos rectos")
+        if clear_radius <= 0:
+            raise MotionError("holding_handle", "para jalar una jaladera da clear_radius > 0: el radio alrededor del "
+                                                "trayecto que ocupa la parte que se mueve")
+        sl = slice(0, 7) if side == "left" else slice(7, 14)
+        start = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+        rgb, depth, K = self._frame()
+        if depth is None:
+            scene = self._scene(depth, K)
+        else:
+            pts = self._without_arms(self._cloud(depth, K))
+            support = self._support_near(depth, K, p, clear_radius + 0.02, clear_radius + 0.08, pct=10)
+            ab = p[:2] - start[:2]
+            t = np.clip(((pts[:, :2] - start[:2]) @ ab) / max(ab @ ab, 1e-9), 0, 1)
+            near = np.hypot(*(pts[:, :2] - start[:2] - t[:, None] * ab).T) < clear_radius
+            hm = HeightMap(pts[~(near & (pts[:, 2] > support + 0.01))])
+            scene = dict(hand=hm, obj=hm)
+        self._pts_now[side] = self._fingers_as_they_are(side)
+        try:
+            segs, _ = self._plan(side, [("line", p)], scene=scene, carry=[False], below=0.0,
+                                 orientations=[(pitch, yaw)], grasp=grasp)
+        finally:
+            self._pts_now[side] = None
+        summary = (f"JALAR mano {side} ('{self.held[side]['name']}'): x={p[0]:.3f} y={p[1]:+.3f} z={p[2]:+.3f} m, "
+                   f"agarre {grasp} pitch {pitch:.0f}° yaw {yaw:.0f}°")
+        ok, note = self.confirm(summary, annotate(rgb))
+        if not ok:
+            raise OperatorRejected(f"el operador rechazó el movimiento{': ' + note if note else ''}")
+        self.log(summary)
+        self._play(side, segs)
+        self.last_grasp[side] = grasp
+        reached = self.kin.fk(side, self.robot.arm_q()[sl]).translation
+        error = float(np.linalg.norm(reached - p))
+        still = self.robot.hand_state(side)[2:].mean() < 0.9 * HAND_CLOSE[2:].mean()
+        if not still:
+            self.held[side] = None
+        data = dict(hand=side, target=p, reached=reached, error_m=error, grasp=grasp, pitch=pitch, yaw=yaw, mode=mode,
+                    moved_m=float(np.linalg.norm(reached - start)), holding=still)
+        return (f"Jalé con la mano {side} {np.linalg.norm(reached - start)*100:.1f} cm, hasta x={reached[0]:.3f} "
+                f"y={reached[1]:+.3f} z={reached[2]:+.3f} m."
+                + ("" if still else " Los dedos ya no tocan la jaladera: se soltó.")), data, [self.look()]
+
+    def set_hand_to(self, side, q6, name=None, fixed=False):
         """Fingers to q6 (0 = open, 1 = closed; thumb rotation, thumb, index, middle, ring, little).
         Closing with `name` and finger contact marks the hand as holding `name`. Opening a hand that
-        holds something drops it."""
+        holds something drops it. fixed: `name` is a handle fixed to furniture (move_tcp then pulls it)."""
         q6 = np.clip(np.asarray(q6, float), 0.0, 1.0)
         before = self.robot.hand_state(side)
         closing = q6[2:].mean() > before[2:].mean() + 0.2
@@ -999,8 +1170,13 @@ class Motion:
                     below = max(0.03, tcp[2] - support)
                 except MotionError:
                     below = 0.08
-                self.held[side] = dict(name=name, below=below, grasp=self.last_grasp[side])
-                msg += f" Marqué la mano {side} como sosteniendo '{name}' (cuelga ~{below*100:.0f} cm bajo el punto de la herramienta)."
+                if fixed:
+                    self.held[side] = dict(name=name, below=0.0, grasp=self.last_grasp[side], fixed=True)
+                    msg += (f" Marqué la mano {side} como sosteniendo la jaladera '{name}': move_tcp con mode line "
+                            f"y clear_radius la jala.")
+                else:
+                    self.held[side] = dict(name=name, below=below, grasp=self.last_grasp[side])
+                    msg += f" Marqué la mano {side} como sosteniendo '{name}' (cuelga ~{below*100:.0f} cm bajo el punto de la herramienta)."
         data = dict(hand=side, command=q6, measured=state, contact=contact, released=released,
                     held=self.held[side]["name"] if self.held[side] else None)
         return msg, data, [self.look()]
@@ -1009,5 +1185,8 @@ class Motion:
         def s(side):
             if side not in self.arms:
                 return "bloqueada (no se mueve en esta sesión)"
-            return f"sostiene '{self.held[side]['name']}'" if self.held[side] else "vacía"
+            if not self.held[side]:
+                return "vacía"
+            return (f"sostiene la jaladera '{self.held[side]['name']}'" if self.held[side].get("fixed")
+                    else f"sostiene '{self.held[side]['name']}'")
         return f"Mano izquierda: {s('left')}. Mano derecha: {s('right')}."

@@ -8,8 +8,12 @@ A controller defines
 `ctx.call(tool, **args)` calls a high- or low-level service tool and returns its ToolResult (`.text`, `.data`,
 `.images`); a refusal raises ToolError with `.code` and `.reason`. `ctx.objects(text)` is `find_objects` data.
 `check` gets the simulator's ground truth (`sim_objects`, name -> [x, y, z]) from before and after main, and
-main's result. Every run is appended to code/<task>/runs.jsonl. A skill is verified when 2 unattended runs of
-its current controller.py (same sha256) succeeded.
+main's result. Every run is appended to code/<task>/runs.jsonl. --verify is the sim verification: 2 runs of
+the current controller.py (same sha256) OK, judged with check(). The trust state (new, trusted, broken) comes
+from the agent's confirmed runs instead (skill_library.trust, docs/adr/0006). A run here on a running service
+can make a skill broken when it fails, but its success counts for trust only after an agent confirms it.
+
+Inside main, ctx.step(name, ok, measured, why) records one step's own check and ends the run when not ok.
 
     python run_skill.py code/pick_can                           # once, against the service on 127.0.0.1:55620
     python run_skill.py code/pick_can --verify --scenes lata_vaso,lata_caja --seeds 2 --depth-shift 8
@@ -23,7 +27,7 @@ import sys
 
 from robot_service import DEFAULT_PORT
 from service_client import ServiceClient, LocalService
-from skill_library import HERE, VERIFY_RUNS, SkillFailed, run_once, status   # SkillFailed: for controllers
+from skill_library import HERE, TRUST_RUNS, VERIFY_RUNS, SkillFailed, run_once, status, trust   # SkillFailed: for controllers
 
 
 def main():
@@ -36,6 +40,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=VERIFY_RUNS, help="--verify: semillas por escena")
     ap.add_argument("--depth-shift", type=int, default=8,
                     help="--verify: error depth->color en px; 8 (~1 cm) por defecto, como el robot real calibrado")
+    ap.add_argument("--seed-start", type=int, default=0,
+                    help="--verify: primera semilla; el benchmark usa semillas que el agente no vio (100+)")
     ap.add_argument("--seg-host", help="--verify: servidor SAM2")
     ap.add_argument("--port", type=int, default=55650, help="--verify: puerto del servicio propio")
     ap.add_argument("--status", action="store_true", help="lista las skills de code/ y si están verificadas")
@@ -45,8 +51,9 @@ def main():
         for d in sorted(glob.glob(os.path.join(HERE, "code", "*", "controller.py"))):
             d = os.path.dirname(d)
             ok, good, n = status(d)
-            print(f"{os.path.relpath(d, HERE):30s} {'verificada' if ok else 'sin verificar'} "
-                  f"({good} de {n} corridas sin operador OK con el controller.py actual)")
+            tr = trust(d)
+            print(f"{os.path.relpath(d, HERE):30s} {tr['state']:8s} ({tr['streak']} de {TRUST_RUNS} corridas "
+                  f"confirmadas seguidas); simulación: {'verificada' if ok else 'sin verificar'} ({good} de {n} OK)")
         return
     args = {}
     for kv in a.arg:
@@ -61,7 +68,7 @@ def main():
     if a.verify:
         extra = ["--depth-shift", str(a.depth_shift)] + (["--seg-host", a.seg_host] if a.seg_host else [])
         for scene in a.scenes.split(","):
-            for seed in range(a.seeds):
+            for seed in range(a.seed_start, a.seed_start + a.seeds):
                 svc = LocalService(a.port, "sim", scene, seed, 0.5, extra=extra)
                 try:
                     print(f"== {scene} semilla {seed} depth_shift {a.depth_shift}", flush=True)
@@ -70,7 +77,7 @@ def main():
                     svc.close()
     else:
         host, port = a.service.split(":")
-        results.append(run_once(a.task, ServiceClient(host, int(port), client="skill"), args)[0])
+        results.append(run_once(a.task, ServiceClient(host, int(port), client="skill"), args, source="cli")[0])
     for r in results:
         print(f"{'OK ' if r['ok'] else 'FAIL'} {r['sim'] or r['backend']} {r['seconds']} s, {r['calls']} llamadas"
               + (f": {r['error']}" if r["error"] else ""))

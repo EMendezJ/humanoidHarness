@@ -1,0 +1,10 @@
+{
+ "harness": "freehand",
+ "model_id": "gpt-6.2-astra",
+ "trial": "runs/bench/freehand/astra/open_drawer/20261209_153451",
+ "cost_usd": 0.735982,
+ "turns": 36,
+ "wall_s": 216.7,
+ "hidden_ok": 3,
+ "hidden_runs": 3
+}

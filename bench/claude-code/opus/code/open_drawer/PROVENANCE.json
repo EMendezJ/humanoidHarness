@@ -1,0 +1,10 @@
+{
+ "harness": "claude-code",
+ "model_id": "claude-opus-5-5",
+ "trial": "runs/bench/claude-code/opus/open_drawer/20261209_153409",
+ "cost_usd": 0.7450982,
+ "turns": 34,
+ "wall_s": 201.9,
+ "hidden_ok": 3,
+ "hidden_runs": 3
+}

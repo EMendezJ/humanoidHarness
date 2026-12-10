@@ -53,6 +53,28 @@ SCENES = {
 }
 TRAY_XY, TRAY_HALF, TRAY_WALL = (0.34, -0.03), (0.07, 0.085), 0.015  # half sizes x, y; low rim (a plate)
 
+# Furniture scenes: a small unit stands on the table where the tray goes (no tray), with one moving part
+# and a handle facing the robot. Closing a hand on the handle holds it, and the part then follows the hand
+# along its joint (drawer: a rail toward the robot; door: a vertical hinge on its left edge). The furniture
+# is kinematic like the robot: it never pushes the arm. Cups inside the drawer move with it.
+VASO_CHICO = ("cylinder", (0.028, 0.035), (0.85, 0.1, 0.1, 1), (0.33, 0.25))
+FURNITURE_SCENES = {
+    "cajon": dict(kind="drawer", objects={
+        "vaso_rojo": VASO_CHICO,
+        "vaso_azul": ("cylinder", (0.028, 0.035), (0.1, 0.25, 0.85, 1), (0.36, -0.24))}),
+    "puerta": dict(kind="door", objects={"vaso_rojo": VASO_CHICO}),
+}
+FURN_FRONT, FURN_BACK, FURN_HALF_Y = 0.43, 0.63, 0.14     # unit footprint, pelvis frame (m)
+DRAWER_TRAVEL = 0.20          # m, how far the drawer comes out: an open Revo2 needs ~18 cm to let go inside
+DOOR_TRAVEL = np.radians(100)  # how far the door swings open
+# The same drawer, already open all the way: the start of close_drawer.
+FURNITURE_SCENES["cajon_abierto"] = dict(FURNITURE_SCENES["cajon"], open=DRAWER_TRAVEL)
+HANDLE_SLIP = 0.04            # m: a hand that moves this far off the handle's path lets go of it
+# With a seed, the unit stands up to this far from its nominal place (x, y in m), so a skill must read the handle
+# from find_objects: a position copied from one run fails in another. x moves less: farther, the arm does not reach
+# the handle; closer, the open drawer's handle leaves the camera view (both seen at 9 mm).
+FURN_JITTER = ((-0.005, 0.005), (-0.03, 0.03))
+
 
 class SimRobot:
     def __init__(self, kin, realtime=False, viewer=False, seed=None, scene="lata_vaso", markers=(),
@@ -62,7 +84,10 @@ class SimRobot:
         stuck on the back of the left hand. cam_error: (rot_vec_deg, translation_m) moves the simulated
         head camera away from the URDF mount (the planner keeps the nominal pose): calibration tests."""
         self.kin = kin
-        self.objects = SCENES[scene]
+        furn = FURNITURE_SCENES.get(scene)
+        self.objects = furn["objects"] if furn else SCENES[scene]
+        self.furniture = furn["kind"] if furn else None
+        self.furn_open = furn.get("open", 0.0) if furn else 0.0
         self.realtime = realtime
         spec = g1_revo2_spec()                  # G1 with BrainCo Revo2 hands, base fixed
         spec.body("pelvis").pos = [0, 0, PELVIS_Z]
@@ -96,9 +121,15 @@ class SimRobot:
         if table:
             wb.add_geom(name="table", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.25, 0.45, top / 2],
                         pos=[0.38, 0, top / 2], rgba=[0.62, 0.47, 0.33, 1], **grp)
+        self.furn_off = np.zeros(2)                    # (x, y) of the unit from its nominal place
+        if self.furniture and seed is not None:
+            frng = np.random.default_rng([seed, 1])    # own stream: the cups keep their seeded positions
+            self.furn_off = np.array([frng.uniform(*FURN_JITTER[0]), frng.uniform(*FURN_JITTER[1])])
+        if self.furniture:
+            self._add_furniture(wb, top, grp)
         # Blue open tray made of five boxes (on the table, or on the floor without one).
         tx, ty = TRAY_XY
-        tray = wb.add_body(name="tray", pos=[tx, ty, top if table else 0.0])
+        tray = wb.add_body(name="tray", pos=[tx, ty, (top if table else 0.0) - (10.0 if self.furniture else 0.0)])
         hx, hy = TRAY_HALF
         tray.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[hx, hy, 0.003],
                       pos=[0, 0, 0.003], rgba=[0.15, 0.3, 0.85, 1], **grp)
@@ -154,6 +185,10 @@ class SimRobot:
                                    if m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE])
         self.obj_adr = {n: m.jnt_qposadr[m.body(n).jntadr[0]] for n in self.objects}
         self.obj_dof = {n: m.jnt_dofadr[m.body(n).jntadr[0]] for n in self.objects}
+        if self.furniture:
+            self.furn_adr = m.jnt_qposadr[m.joint("mueble_joint").id]
+            self.furn_q = self.furn_open        # drawer opening (m) or door angle (rad)
+            self.handle_geom = m.geom("jaladera").id
 
         self.q_robot = np.zeros(len(self.robot_adr))
         # Start with both hands up and outside the view (the pose the real robot raises its arms to before a
@@ -331,8 +366,104 @@ class SimRobot:
 
     # ---------------------------------------------------------------- sim internals
     def object_positions(self):
-        """Ground truth for the self-test, relative to the pelvis."""
-        return {n: self.data.qpos[a:a + 3] - np.array([0, 0, PELVIS_Z]) for n, a in self.obj_adr.items()}
+        """Ground truth for the self-test, relative to the pelvis. Furniture: "jaladera" is the handle's
+        centre, and "cajon_abierto_m" / "puerta_abierta_grados" how far the moving part is open (in x)."""
+        out = {n: self.data.qpos[a:a + 3] - np.array([0, 0, PELVIS_Z]) for n, a in self.obj_adr.items()}
+        if self.furniture:
+            mujoco.mj_forward(self.model, self.data)
+            out["jaladera"] = self.data.geom_xpos[self.handle_geom] - np.array([0, 0, PELVIS_Z])
+            key, value = (("cajon_abierto_m", self.furn_q) if self.furniture == "drawer"
+                          else ("puerta_abierta_grados", np.degrees(self.furn_q)))
+            out[key] = np.array([value, 0.0, 0.0])
+        return out
+
+    def _add_furniture(self, wb, top, grp):
+        """The unit on the table: a fixed carcass and a drawer on a rail, or a door on a hinge."""
+        wood, front, metal = [0.78, 0.66, 0.5, 1], [0.92, 0.92, 0.88, 1], [0.35, 0.35, 0.38, 1]
+        x0, x1, hy = FURN_FRONT, FURN_BACK, FURN_HALF_Y
+        cx, dx = (x0 + x1) / 2, (x1 - x0) / 2
+        unit = wb.add_body(name="mueble", pos=[self.furn_off[0], self.furn_off[1], top])
+
+        def box(body, center, half, rgba, name=None):
+            kw = dict(name=name) if name else {}
+            body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=list(half), pos=list(center), rgba=rgba, **kw, **grp)
+
+        def handle(body, center, along):
+            """A bar handle 2.5 cm in front of the face (two posts), lying along y or z."""
+            hx_, hz_ = center[0], center[2]
+            half = [0.006, 0.05, 0.006] if along == "y" else [0.006, 0.006, 0.035]
+            box(body, center, half, metal, name="jaladera")
+            for s_ in (-1, 1):
+                off = [0, s_ * 0.042, 0] if along == "y" else [0, 0, s_ * 0.028]
+                box(body, [hx_ + 0.0125, center[1] + off[1], hz_ + off[2]], [0.0125, 0.005, 0.005], metal)
+
+        if self.furniture == "drawer":
+            h, base = 0.16, 0.05
+            box(unit, [cx, 0, base / 2], [dx, hy, base / 2], wood)                 # solid base under the drawer
+            box(unit, [cx, 0, h - 0.005], [dx, hy, 0.005], wood)                    # top
+            for s_ in (-1, 1):
+                box(unit, [cx, s_ * (hy - 0.005), h / 2], [dx, 0.005, h / 2], wood)  # sides
+            box(unit, [x1 - 0.005, 0, h / 2], [0.005, hy, h / 2], wood)             # back
+            drawer = unit.add_body(name="cajon", pos=[0, 0, 0])
+            drawer.add_joint(name="mueble_joint", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[-1, 0, 0],
+                             range=[0, DRAWER_TRAVEL])
+            iy, ix0, ix1 = hy - 0.012, x0 + 0.004, x1 - 0.02
+            box(drawer, [(ix0 + ix1) / 2, 0, base + 0.004], [(ix1 - ix0) / 2, iy, 0.004], front)   # bottom
+            for s_ in (-1, 1):
+                box(drawer, [(ix0 + ix1) / 2, s_ * iy, base + 0.035], [(ix1 - ix0) / 2, 0.004, 0.031], front)
+            box(drawer, [ix1, 0, base + 0.035], [0.004, iy, 0.031], front)
+            box(drawer, [x0 - 0.004, 0, (base + h) / 2 - 0.004], [0.004, hy - 0.002, (h - base) / 2 - 0.006], front)
+            handle(drawer, [x0 - 0.008 - 0.025, 0, 0.092], "y")
+        else:
+            h = 0.16
+            box(unit, [cx, 0, 0.005], [dx, hy, 0.005], wood)
+            box(unit, [cx, 0, h - 0.005], [dx, hy, 0.005], wood)
+            for s_ in (-1, 1):
+                box(unit, [cx, s_ * (hy - 0.005), h / 2], [dx, 0.005, h / 2], wood)
+            box(unit, [x1 - 0.005, 0, h / 2], [0.005, hy, h / 2], wood)
+            box(unit, [cx, 0, 0.08], [dx - 0.01, hy - 0.01, 0.004], wood)                 # shelf
+            # Hinge on the left edge (robot's left, +y); the door swings open toward the robot.
+            door = unit.add_body(name="puerta", pos=[x0 - 0.005, hy, 0])
+            door.add_joint(name="mueble_joint", type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0, 0, -1],
+                           pos=[0, 0, 0], range=[0, DOOR_TRAVEL])
+            box(door, [0, -hy, h / 2], [0.005, hy, h / 2 - 0.004], front)
+            handle(door, [-0.005 - 0.025, -2 * hy + 0.03, 0.085], "z")
+
+    def _follow_handle(self):
+        """The moving part follows a hand holding its handle, along its joint, within its range. A hand that
+        moves more than HANDLE_SLIP off the handle's path lets go."""
+        for side, att in self.attached.items():
+            if att is None or att[0] != "@mueble":
+                continue
+            g = att[1]
+            tcp = self._tcp_world(side).translation
+            if self.furniture == "drawer":
+                q = float(np.clip(g["q0"] + (g["tcp0"][0] - tcp[0]), 0.0, DRAWER_TRAVEL))
+                expect = g["tcp0"] + np.array([-(q - g["q0"]), 0, 0])
+            else:
+                hinge = np.array([FURN_FRONT - 0.005, FURN_HALF_Y]) + self.furn_off
+                a0, a1 = g["tcp0"][:2] - hinge, tcp[:2] - hinge
+                turn = np.arctan2(a0[0] * a1[1] - a0[1] * a1[0], a0 @ a1)     # + = counter-clockwise
+                q = float(np.clip(g["q0"] - turn, 0.0, DOOR_TRAVEL))          # the door opens clockwise
+                c, s_ = np.cos(-(q - g["q0"])), np.sin(-(q - g["q0"]))
+                expect = np.array([*(hinge + np.array([[c, -s_], [s_, c]]) @ a0), g["tcp0"][2]])
+            if np.linalg.norm(tcp - expect) > HANDLE_SLIP:
+                self.attached[side] = None              # the hand slipped off the handle
+                continue
+            if self.furniture == "drawer" and q != self.furn_q:
+                self._carry_in_drawer(q - self.furn_q)
+            self.furn_q = q
+
+    def _carry_in_drawer(self, dq):
+        """Objects standing in the drawer move with it."""
+        x_front, h_top = FURN_FRONT + self.furn_off[0] - self.furn_q, 0.16
+        for n, a in self.obj_adr.items():
+            if any(att and att[0] == n for att in self.attached.values()):
+                continue
+            p = self.data.qpos[a:a + 3] - np.array([0, 0, PELVIS_Z])
+            if (x_front < p[0] < FURN_BACK + self.furn_off[0] and abs(p[1] - self.furn_off[1]) < FURN_HALF_Y
+                    and 0.04 < p[2] < h_top):
+                self.data.qpos[a] -= dq
 
     def _tcp_world(self, side):
         q7 = self.data.qpos[self.arm_adr[:7] if side == "left" else self.arm_adr[7:]]
@@ -341,6 +472,17 @@ class SimRobot:
 
     def _try_grasp(self, side):
         tcp = self._tcp_world(side)
+        if self.furniture and not any(att and att[0] == "@mueble" for att in self.attached.values()):
+            mujoco.mj_forward(self.model, self.data)
+            handle = self.data.geom_xpos[self.handle_geom].copy()
+            # Distance to the bar (its long axis is the geom's largest half-size), not to its centre.
+            half = self.model.geom_size[self.handle_geom]
+            axis = self.data.geom_xmat[self.handle_geom].reshape(3, 3)[:, int(np.argmax(half))]
+            rel = tcp.translation - handle
+            along = float(np.clip(rel @ axis, -half.max(), half.max()))
+            if np.linalg.norm(rel - along * axis) < 0.025:
+                self.attached[side] = ("@mueble", dict(tcp0=tcp.translation.copy(), handle0=handle, q0=self.furn_q))
+                return
         best = None
         for n, a in self.obj_adr.items():
             if any(att and att[0] == n for att in self.attached.values()):
@@ -368,8 +510,12 @@ class SimRobot:
             for adr, angle in hand_qpos_targets(self.model, side, self.hand_state(side)):
                 d.qpos[adr] = angle
         d.qvel[self.robot_dof] = 0.0
+        if self.furniture:
+            self._follow_handle()
+            d.qpos[self.furn_adr] = self.furn_q
+            d.qvel[self.model.jnt_dofadr[self.model.joint("mueble_joint").id]] = 0.0
         for side, att in self.attached.items():
-            if att is None:
+            if att is None or att[0] == "@mueble":
                 continue
             name, T_rel = att
             T = self._tcp_world(side) * T_rel

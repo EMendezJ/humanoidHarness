@@ -1,0 +1,10 @@
+{
+ "harness": "freehand",
+ "model_id": "claude-opus-5-5",
+ "trial": "runs/bench/freehand/opus/open_drawer/20261209_153522",
+ "cost_usd": 0.613941,
+ "turns": 29,
+ "wall_s": 217.5,
+ "hidden_ok": 3,
+ "hidden_runs": 3
+}

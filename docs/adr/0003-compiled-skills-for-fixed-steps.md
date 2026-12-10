@@ -1,6 +1,6 @@
 # 0003: Compiled skills for fixed steps, the agent for changing steps
 
-Date: 2026-12-09. Status: accepted. Built in task 3.3.
+Date: 2026-12-09. Status: accepted. Built in task 3.3. The verification rule is replaced by ADR 0006.
 
 ## Context
 

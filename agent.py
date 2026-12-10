@@ -86,7 +86,7 @@ class Session:
         self.robot, self.effort, self.fast = robot, effort, fast
         # Fixed for the whole session (prompt cache + preserved thinking need an unchanged prefix).
         self.system = SYSTEM + ARMS_NOTE[tuple(robot.arms)]
-        self.tools = [strict_tool(t) for t in robot.tools() if t["level"] == "high"]
+        self.tools = [strict_tool(t) for t in robot.tools() if t["level"] in ("high", "agent")]
         self.run_dir = run_dir
         self.max_tokens = max_tokens
         self.client = anthropic.Anthropic()

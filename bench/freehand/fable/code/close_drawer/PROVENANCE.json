@@ -1,0 +1,10 @@
+{
+ "harness": "freehand",
+ "model_id": "claude-fable-5-2",
+ "trial": "runs/bench/freehand/fable/close_drawer/20261209_154523",
+ "cost_usd": 4.526708,
+ "turns": 47,
+ "wall_s": 864.3,
+ "hidden_ok": 3,
+ "hidden_runs": 3
+}

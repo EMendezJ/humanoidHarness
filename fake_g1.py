@@ -30,7 +30,7 @@ from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_
 
 from kinematics import G1Kinematics
 from robot_real import ARM_IDS
-from robot_sim import SimRobot, SCENES
+from robot_sim import SimRobot, SCENES, FURNITURE_SCENES
 
 MODE_MACHINE = 5      # our G1 Edu U7 (see the team manual)
 DT = 0.004            # sim step and rt/lowstate period: 250 Hz, the rate RealRobot publishes rt/lowcmd at
@@ -39,7 +39,7 @@ SIDES = ("left", "right")
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scene", default="lata_caja", choices=list(SCENES))
+    ap.add_argument("--scene", default="lata_caja", choices=list(SCENES) + list(FURNITURE_SCENES))
     ap.add_argument("--domain", type=int, default=1, help="dominio DDS (1 = simulación; 0 es el robot real)")
     ap.add_argument("--iface", default="lo")
     ap.add_argument("--cam-port", type=int, default=55600)

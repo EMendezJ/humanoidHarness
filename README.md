@@ -160,9 +160,10 @@ MUJOCO_GL=egl python selftest_service.py --backend fake --scenes lata_caja
 
 #### Herramientas del servicio
 
-Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `find_objects`, `pick`, `place` y `home`.
-`find_objects` encuentra los objetos que sobresalen de la mesa y da su píxel, posición 3D, alto, ancho y color, sin
-que nadie señale un píxel. `run_skill` corre una skill verificada de `code/` (aparece solo si hay alguna). Las de
+Las herramientas de alto nivel son `look`, `status`, `inspect_point`, `find_objects`, `pick`, `place`, `place_at` y
+`home`. `find_objects` encuentra los objetos que sobresalen de la mesa y da su píxel, posición 3D, alto, ancho,
+color y, si es un mueble, su jaladera, sin que nadie señale un píxel. `place_at` es `place` con el destino en metros,
+por ejemplo dentro de un cajón abierto. `run_skill` corre una skill verificada de `code/` (aparece solo si hay alguna). Las de
 bajo nivel son estas:
 
 - `joint_state` lee los ángulos de los brazos, la pose del punto de la herramienta en el marco de la pelvis, los
@@ -170,8 +171,10 @@ bajo nivel son estas:
 - `depth` regresa la imagen de profundidad en colores y su rango en metros.
 - `move_tcp` lleva el punto de la herramienta de una mano a `x`, `y`, `z` en metros, marco de la pelvis. Usa la
   orientación de `pick` (`grasp`, `pitch`, `yaw`), en movimiento articular (`free`) o en línea recta (`line`).
-- `set_hand` pone los dedos en `open`, `closed` o 6 valores de 0 a 1. Si la mano cierra con `object` y los dedos
-  tocan algo, la mano queda marcada como sosteniendo ese objeto. Si la mano abre, suelta lo que sostiene.
+- `set_hand` pone los dedos en `open`, `closed`, `hook` (a medio doblar, para jaladeras) o 6 valores de 0 a 1. Si la
+  mano cierra con `object` y los dedos tocan algo, la mano queda marcada como sosteniendo ese objeto. Con
+  `fixed: true` el objeto es la jaladera de un mueble: mientras la sostiene, cada `move_tcp` en línea recta con
+  `clear_radius` jala o empuja la parte que se mueve. Si la mano abre, suelta lo que sostiene.
 
 Cada `move_tcp` pasa por las mismas revisiones que `pick`: la caja de trabajo, los choques del robot consigo mismo
 y la distancia de la mano a la mesa y a los objetos según la imagen de profundidad. Para bajar junto a un objeto,

@@ -33,6 +33,7 @@ import base64
 import datetime
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -53,7 +54,8 @@ DEFAULT_PORT = 55620
 SPEED_CAP = {"sim": 2.0, "fake": 1.0, "real": 1.0}   # rad/s; real = robot_real.MAX_TARGET_SPEED
 SPEED_DEFAULT = {"sim": 1.0, "fake": 0.4, "real": 0.4}
 IMG_W, IMG_H = 640, 480
-HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED}
+HAND_PRESETS = {"open": HAND_OPEN, "closed": HAND_CLOSED,
+                "hook": np.array([0.0, 0.0, 0.6, 0.6, 0.6, 0.6])}   # fingers half bent, thumb out: for handles
 
 
 class ToolError(Exception):
@@ -80,7 +82,8 @@ class ToolResult(NamedTuple):
 @dataclass(frozen=True)
 class Tool:
     name: str
-    level: str          # high: plans the motion itself. low: direct control, same checks. internal: tests, recordings
+    level: str          # high: plans the motion itself. low: direct control, same checks. agent: for agents, not
+                        # controllers (confirm_run, ask_operator). internal: tests, recordings
     description: str    # what agents read, in Spanish
     params: dict        # JSON Schema properties; "default" fills an optional argument that is missing
     required: tuple
@@ -121,6 +124,10 @@ def _place(h, a):
     return h.motion.place(a["x"], a["y"], a["hand"])
 
 
+def _place_at(h, a):
+    return h.motion.place_at(a["x"], a["y"], a["hand"])
+
+
 def _home(h, a):
     return h.motion.home()
 
@@ -143,18 +150,20 @@ def _move_tcp(h, a):
 def _set_hand(h, a):
     pos = a["position"]
     q6 = HAND_PRESETS[pos] if isinstance(pos, str) else np.array(pos, float)
-    return h.motion.set_hand_to(h.one_hand(a["hand"]), q6, a["object"])
+    return h.motion.set_hand_to(h.one_hand(a["hand"]), q6, a["object"], a["fixed"])
 
 
 class _HostClient:
     """ServiceClient's surface over the ToolHost itself: a skill run by the run_skill tool calls the tools
-    in-process, each with its own checks and audit record (client "skill:<name>")."""
+    in-process, each with its own checks and audit record (client "skill:<name>"). watch: after each motion,
+    keep a camera image, so the agent can review every step of a new skill (docs/adr/0006)."""
 
-    def __init__(self, host, skill):
+    def __init__(self, host, skill, watch=False):
         self.host, self.skill, self.backend = host, skill, host.backend
+        self.watch, self.frames = watch, []      # frames: [(n, tool, short text, image)]
 
     def tools(self):
-        return [t for t in self.host.tools() if t["name"] != "run_skill"]
+        return [t for t in self.host.tools() if t["name"] != "run_skill" and t["level"] != "agent"]
 
     def info(self):
         return {"sim": self.host.sim_info}
@@ -163,14 +172,32 @@ class _HostClient:
         if self.host.stop.is_set():
             raise ToolError("stopped", f"se pidió detener la skill {self.skill} antes de '{name}'. Espera "
                                        f"nuevas instrucciones.")
-        return self.host.call(name, args, client=f"skill:{self.skill}")
+        r = self.host.call(name, args, client=f"skill:{self.skill}")
+        tool = self.host.catalog.get(name)
+        if self.watch and tool is not None and tool.moves:
+            self.frames.append((len(self.frames) + 1, name, r.text[:120], self.host.motion.look()))
+        return r
+
+
+WATCH_IMAGES = 8      # most step images that run_skill returns for a new skill
+
+
+def _pick_frames(frames, n=WATCH_IMAGES):
+    """At most n frames, spread over the run, always with the last one."""
+    if len(frames) <= n:
+        return frames
+    idx = sorted({round(i * (len(frames) - 1) / (n - 1)) for i in range(n)})
+    return [frames[i] for i in idx]
+
+
+STATE_ES = {"new": "nueva (new)", "trusted": "confiable (trusted)", "broken": "rota (broken)"}
 
 
 def _run_skill(h, a):
     name = a["name"]
-    skills = skill_library.verified_skills()
+    skills = skill_library.all_skills()
     if name not in skills:
-        raise ToolError("bad_request", f"no hay una skill verificada '{name}'; hay: {sorted(skills) or 'ninguna'}")
+        raise ToolError("bad_request", f"no hay una skill '{name}'; hay: {sorted(skills) or 'ninguna'}")
     try:
         args = json.loads(a["args"] or "{}")
     except ValueError:
@@ -179,22 +206,105 @@ def _run_skill(h, a):
         raise ToolError("bad_request", "'args' debe ser un objeto JSON, p. ej. '{\"color\": \"verde\"}' o '{}'")
     if h.skill:
         raise ToolError("bad_request", f"ya corre la skill {h.skill}")
+    d = skills[name]
+    before = skill_library.trust(d)["state"]
+    client = _HostClient(h, name, watch=before != "trusted")
     h.stop.clear()
     h.skill = name
     try:
-        rec, exc = skill_library.run_once(skills[name], _HostClient(h, name), args, log=h.log, record=h.skill_log)
+        rec, exc = skill_library.run_once(d, client, args, log=h.log, record=h.skill_log, source="agent")
     finally:
         h.skill = None
+    h.open_runs.add(rec["run_id"])
     if isinstance(exc, ToolError):
-        raise ToolError(exc.code, f"la skill {name} se detuvo: {exc.message}", exc.retry, exc.reason)
-    if not rec["ok"]:
-        raise ToolError("refused", f"la skill {name} falló: {rec['error'].splitlines()[0]}", retry=True,
-                        reason="skill_failed")
-    text = (f"La skill {name} terminó bien: {rec['calls']} llamadas en {rec['seconds']} s. Resultado: "
-            f"{json.dumps(_plain(rec['result']), ensure_ascii=False)}. {h.motion.status()}")
-    data = {"skill": name, "result": rec["result"], "seconds": rec["seconds"], "calls": rec["calls"],
-            "hands": h.motion.hands()}
-    return text, data, [h.motion.look()]
+        raise ToolError(exc.code, f"la skill {name} se detuvo (run_id {rec['run_id']}): {exc.message}", exc.retry,
+                        exc.reason)
+    if not rec["skill_ok"]:
+        raise ToolError("refused", f"la skill {name} falló (run_id {rec['run_id']}): "
+                                   f"{rec['error'].splitlines()[0]}. La skill quedó rota (broken): termina la tarea "
+                                   f"con herramientas desde donde quedó y luego corrige code/{name}/controller.py.",
+                        retry=True, reason="skill_failed")
+    frames = _pick_frames(client.frames)
+    steps = "; ".join(f"{s['step']} {'OK' if s['ok'] else 'FALLÓ'}" for s in rec["steps"]) or "ninguno reportado"
+    if frames:
+        review = ("Es una skill nueva: revisa la imagen de cada paso (" + "; ".join(
+            f"imagen {i + 1} = paso {n} {tool}" for i, (n, tool, _, _) in enumerate(frames))
+                  + ") y si cada paso hizo lo que dice. ")
+    else:
+        review = "Es una skill confiable: revisa solo la imagen final. "
+    text = (f"La skill {name} dice que terminó bien según sus propias revisiones (run_id {rec['run_id']}, estado "
+            f"{STATE_ES[before]}): {rec['calls']} llamadas en {rec['seconds']} s. Pasos: {steps}. Resultado: "
+            f"{json.dumps(_plain(rec['result']), ensure_ascii=False)}. {h.motion.status()} {review}"
+            f"Luego revisa cada condición de la tarea en la imagen final y llama confirm_run con run_id "
+            f"{rec['run_id']}: success true solo si todas se cumplen.")
+    data = {"skill": name, "run_id": rec["run_id"], "state": before, "result": rec["result"],
+            "steps": rec["steps"], "seconds": rec["seconds"], "calls": rec["calls"], "hands": h.motion.hands(),
+            "step_images": [{"step": n, "tool": tool, "text": t} for n, tool, t, _ in frames]}
+    return text, data, [img for *_, img in frames] + [h.motion.look()]
+
+
+def _confirm_run(h, a):
+    run_id = a["run_id"]
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,40}\.[0-9a-f]{6}", run_id):
+        raise ToolError("bad_request", f"'{run_id}' no es un run_id; run_skill lo da, p. ej. 'pick_can.3fa9c1'")
+    d, rec = skill_library.find_run(run_id)
+    if rec is None:
+        raise ToolError("bad_request", f"no existe la corrida {run_id}; run_skill da el run_id")
+    if rec.get("confirmed") is not None:
+        raise ToolError("bad_request", f"la corrida {run_id} ya tiene revisión final")
+    assisted = run_id in h.assisted_runs
+    rec = skill_library.confirm(d, run_id, a["success"], a["why"], assisted)
+    h.open_runs.discard(run_id)
+    t = skill_library.trust(d)
+    name = os.path.basename(d)
+    if rec["skill_ok"] and not a["success"]:
+        head = (f"La skill {name} dijo que terminó bien, pero tu revisión dice que no: la skill está equivocada y "
+                f"quedó rota (broken). Termina la tarea con herramientas desde donde quedó y corrige "
+                f"code/{name}/controller.py para que su propia revisión detecte esta falla.")
+    elif t["state"] == "trusted":
+        head = f"Corrida {run_id} confirmada. La skill {name} es confiable (trusted): {t['streak']} corridas OK seguidas."
+    else:
+        head = (f"Corrida {run_id} anotada. La skill {name} está {STATE_ES[t['state']]}: {t['streak']} de "
+                f"{skill_library.TRUST_RUNS} corridas OK seguidas sin ayuda del operador.")
+    if assisted:
+        head += " Esta corrida tuvo ayuda del operador (ask_operator), así que no cuenta para la confianza."
+    return head, {"run_id": run_id, "skill": name, "assisted": assisted, **t}, []
+
+
+def _ask_operator(h, a):
+    if not h.operator_dir or not h.ask_operator:
+        raise ToolError("refused", "no hay operador en esta sesión que pueda responder. "
+                                   "Sigue con tus herramientas.", reason="no_operator")
+    req_id = f"{time.time():.3f}"
+    req, rep = os.path.join(h.operator_dir, "request.json"), os.path.join(h.operator_dir, "reply.json")
+    if os.path.exists(rep):
+        os.remove(rep)
+    with open(req, "w") as f:
+        json.dump({"id": req_id, "message": a["message"]}, f, ensure_ascii=False)
+    h.assisted_runs |= h.open_runs      # every run not yet checked had help
+    h.log(f"\n[OPERADOR] {a['message']}\n  Responde con: python operator_console.py --dir {h.operator_dir}")
+    h.stop.clear()
+    t0 = time.time()
+    try:
+        while time.time() - t0 < a["timeout_s"]:
+            if h.stop.is_set():
+                raise ToolError("stopped", "se pidió detener mientras esperabas al operador. Espera nuevas "
+                                           "instrucciones.")
+            if os.path.exists(rep):
+                try:
+                    reply = json.load(open(rep))
+                except ValueError:
+                    reply = None
+                if reply and reply.get("id") == req_id:
+                    os.remove(rep)
+                    return (f"El operador respondió: {reply.get('text', '')}. Revisa la escena con look antes de "
+                            f"seguir.", {"reply": reply.get("text", "")}, [])
+            time.sleep(0.2)
+    finally:
+        if os.path.exists(req):
+            os.remove(req)
+    raise ToolError("refused", f"el operador no respondió en {a['timeout_s']} s. Sigue con tus herramientas o "
+                               f"vuelve a pedir ayuda.", retry=True, reason="operator_timeout")
 
 
 def _camera_info(h, a):
@@ -217,20 +327,54 @@ def _feed(h, a):
 
 
 def _skill_tool():
-    """run_skill, when code/ has verified skills (read when the service starts)."""
-    skills = skill_library.verified_skills()
-    if not skills:
+    """run_skill and confirm_run, when code/ has skills (read when the service starts). With --skills-dir (the
+    skill sandbox) they are always there and run_skill takes any name, because the agent adds skills while the
+    service runs; the skill is checked when it is called."""
+    skills = skill_library.all_skills()
+    if not skills and not skill_library.LIVE:
         return []
-    listing = " ".join(f"[{n}] {skill_library.describe(d)}" for n, d in skills.items())
-    return [Tool("run_skill", "high",
-                 "Corre una skill verificada: un programa sin IA que repite una tarea que ya funcionó, más rápido y "
-                 "sin costo de modelo. Úsala cuando la tarea o un paso de ella coincide con una skill. Si falla, "
-                 "el error dice en qué paso. Skills: " + listing,
-                 {"name": {"type": "string", "enum": sorted(skills), "description": "Nombre de la skill"},
+    listing = " ".join(f"[{n}, {skill_library.trust(d)['state']}] {skill_library.describe(d)}"
+                       for n, d in skills.items()) or "ninguna todavía"
+    name = ({"type": "string", "minLength": 2, "maxLength": 41,
+             "description": "Nombre de la skill: la carpeta code/<nombre>/"} if skill_library.LIVE else
+            {"type": "string", "enum": sorted(skills), "description": "Nombre de la skill"})
+    confirm = Tool("confirm_run", "agent",
+                   "Anota tu revisión final de una corrida de run_skill: después de la skill, revisa cada condición "
+                   "de la tarea en una imagen nueva y di si se cumplen todas. Así la skill gana o pierde confianza: "
+                   "2 corridas OK seguidas sin ayuda del operador la hacen confiable (trusted); una falla la deja "
+                   "rota (broken).",
+                   {"run_id": {"type": "string", "minLength": 9, "maxLength": 48, "pattern": "^[a-z][a-z0-9_]{1,40}\\.[0-9a-f]{6}$",
+                               "description": "El run_id que devolvió run_skill"},
+                    "success": {"type": "boolean", "description": "true solo si todas las condiciones de la tarea "
+                                                                  "se ven cumplidas en la imagen"},
+                    "why": {"type": "string", "minLength": 3, "maxLength": 300,
+                            "description": "Qué condición viste cumplida o no, en una frase"}},
+                   ("run_id", "success", "why"), _confirm_run)
+    return [confirm, Tool("run_skill", "high",
+                 "Corre una skill: un programa sin IA que repite una tarea que ya funcionó, más rápido y sin costo "
+                 "de modelo. Úsala cuando la tarea o un paso de ella coincide con una skill. Cada skill tiene un "
+                 "estado: new (nueva: te devuelve una imagen de cada paso para que la revises), trusted "
+                 "(confiable: solo la imagen final) o broken (rota: su última corrida falló; corrígela antes). "
+                 "Después de cada corrida que termine bien, llama confirm_run con tu revisión. Si falla, el error "
+                 "dice en qué paso. Skills: " + listing,
+                 {"name": name,
                   "args": {"type": "string", "maxLength": 400, "default": "{}",
                            "description": "Argumentos de la skill como objeto JSON, p. ej. '{\"color\": \"verde\"}'; "
                                           "'{}' para usar los de por defecto"}},
                  ("name",), _run_skill, grid=True)]
+
+
+def _operator_tool():
+    return Tool("ask_operator", "agent",
+                "Pide ayuda al operador del laboratorio y espera su respuesta, p. ej. 'Se cayó un vaso, ponlo de pie "
+                "en la mesa'. Úsala solo cuando ya no puedes seguir con tus herramientas. La corrida de una skill "
+                "que todavía no revisaste con confirm_run queda como corrida con ayuda y no cuenta para la "
+                "confianza.",
+                {"message": {"type": "string", "minLength": 5, "maxLength": 300,
+                             "description": "Qué necesitas que haga el operador, en una o dos frases"},
+                 "timeout_s": {"type": "integer", "minimum": 30, "maximum": 1800, "default": 600,
+                               "description": "Segundos que esperas la respuesta"}},
+                ("message",), _ask_operator)
 
 
 def tool_catalog(arms):
@@ -275,6 +419,12 @@ def tool_catalog(arms):
              "a la pose de espera. Regresa una foto nueva.",
              {**xy, "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
              ("x", "y"), _place, moves=True, grid=True),
+        Tool("place_at", "high",
+             "Como place, pero el destino es un punto en metros (marco de la pelvis), p. ej. una posición de "
+             "find_objects o el interior de un cajón abierto. Baja el objeto hasta la superficie que se ve ahí.",
+             {"x": coord("x", "Adelante"), "y": coord("y", "Lateral (+ = izquierda)"),
+              "hand": {**hand, "description": "Mano que sostiene el objeto (auto = la que tenga algo)."}},
+             ("x", "y"), _place_at, moves=True, grid=True),
         Tool("home", "high",
              "Lleva los brazos disponibles a la pose de espera (manos arriba, fuera de la vista de la cámara).",
              {}, (), _home, moves=True, grid=True),
@@ -309,11 +459,17 @@ def tool_catalog(arms):
               "position": {"oneOf": [{"type": "string", "enum": list(HAND_PRESETS)},
                                      {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
                                       "minItems": 6, "maxItems": 6}],
-                           "description": "open, closed, o 6 valores de 0 (abierto) a 1 (cerrado): rotación del "
+                           "description": "open, closed, hook (dedos a medio doblar, para jaladeras), o 6 valores de 0 "
+                                          "(abierto) a 1 (cerrado): rotación del "
                                           "pulgar, pulgar, índice, medio, anular, meñique."},
-              "object": {**obj, "description": "Nombre del objeto que la mano agarra al cerrar"}},
+              "object": {**obj, "description": "Nombre del objeto que la mano agarra al cerrar"},
+              "fixed": {"type": "boolean", "default": False,
+                        "description": "true si el objeto está fijo a un mueble (la jaladera de un cajón o de una "
+                                       "puerta). Mientras la mano lo sostiene, move_tcp solo acepta mode line con "
+                                       "clear_radius, y cada tramo jala la parte que se mueve."}},
              ("position",), _set_hand, moves=True, grid=True),
         *_skill_tool(),
+        _operator_tool(),
         Tool("camera_info", "internal", "Matriz K de la cámara y tamaño de la imagen.", {}, (), _camera_info),
         Tool("sim_objects", "internal", "Posición real de cada objeto, solo en la simulación (pruebas).",
              {}, (), _sim_objects),
@@ -418,6 +574,9 @@ class ToolHost:
         self.sim_info = None    # sim: {scene, seed, depth_shift, tcp_error}, reported by the "info" control op
         self.skill = None       # the skill run_skill is running: one stop covers all of its motions
         self.skill_log = True   # run_skill appends each run to code/<task>/runs.jsonl (off in tests)
+        self.open_runs = set()      # run_skill runs that the agent has not checked with confirm_run yet
+        self.assisted_runs = set()  # runs that had ask_operator help before their final check
+        self.ask_operator = True    # False: nobody answers ask_operator (the skill sandbox), it refuses at once
         self.arms = tuple(motion.arms)
         self.catalog = tool_catalog(self.arms)
         self.operator_dir = os.path.expanduser(operator_dir) if operator_dir else None
@@ -599,10 +758,13 @@ def add_backend_args(ap):
     ap.add_argument("--view", action="store_true", help="ventana con la imagen de cada movimiento")
     ap.add_argument("--viewer", action="store_true", help="visor MuJoCo (sim)")
     ap.add_argument("--realtime", action="store_true", help="sim a velocidad real sin visor")
-    ap.add_argument("--scene", default="lata_vaso", help="escena de la simulación: recoger_mesa | lata_vaso | lata_caja | cilindro_azul | vacia")
+    ap.add_argument("--scene", default="lata_vaso", help="escena de la simulación: recoger_mesa | lata_vaso | lata_caja | cilindro_azul | vacia | cajon | cajon_abierto | puerta")
     ap.add_argument("--seed", type=int, default=None, help="semilla de la escena (sim)")
     ap.add_argument("--record", help="sim: graba la sesión en este .mp4")
+    ap.add_argument("--no-ask-operator", action="store_true",
+                    help="nadie responde ask_operator (sandbox de skills): se niega con no_operator")
     ap.add_argument("--no-skill-log", action="store_true", help="run_skill no anota en code/<task>/runs.jsonl (pruebas)")
+    ap.add_argument("--skills-dir", help="carpeta de skills de run_skill (por defecto code/ del repo; bench: la del sandbox)")
     ap.add_argument("--depth-shift", type=int, default=0,
                     help="sim: la depth se corre PX píxeles a la derecha del color (error del robot real; 8 px ~ 1 cm)")
     ap.add_argument("--tcp-error", type=lambda t: [float(x) for x in t.split(",")],
@@ -630,6 +792,9 @@ def make_confirm(view):
 
 def build_host(a, audit_dir=None):
     """Robot + Motion + ToolHost from the add_backend_args options. Returns (host, q_start)."""
+    if a.skills_dir:
+        skill_library.SKILLS_DIR = os.path.abspath(a.skills_dir)
+        skill_library.LIVE = True
     kin = G1Kinematics()
     arms = ("left", "right") if a.arms == "both" else (a.arms,)
     if a.backend == "sim":
@@ -671,14 +836,15 @@ def build_host(a, audit_dir=None):
     host = ToolHost(motion, a.backend, operator_dir=a.operator_dir, audit_dir=audit_dir, log=log,
                     unattended=a.unattended)
     host.skill_log = not a.no_skill_log
+    host.ask_operator = not a.no_ask_operator
     if a.backend == "sim":
         host.sim_info = dict(scene=a.scene, seed=a.seed, depth_shift=a.depth_shift, tcp_error=a.tcp_error)
     return host, robot.arm_q()
 
 
 def run_dir(kind, backend):
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs",
-                     datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{kind}_{backend}")
+    root = os.environ.get("HH_RUNS_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs")
+    d = os.path.join(root, datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + f"_{kind}_{backend}")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -753,12 +919,13 @@ def main():
     add_backend_args(ap)
     ap.add_argument("--bind", default="127.0.0.1", help="dirección de escucha; 127.0.0.1 = solo esta máquina")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="puerto de herramientas; control = puerto + 1")
+    ap.add_argument("--audit-dir", help="carpeta del registro de auditoría (por defecto runs/<fecha>_service_<backend>)")
     a = ap.parse_args()
     if a.backend == "real" and not a.operator_dir:
         ap.error("--backend real necesita --operator-dir (interruptor del operador)")
     if a.backend == "real" and a.unattended:
         ap.error("--unattended no se permite con --backend real")
-    audit = run_dir("service", a.backend)
+    audit = a.audit_dir or run_dir("service", a.backend)
     host, q_start = build_host(a, audit_dir=audit)
     print(f"Registro de auditoría en {audit}/audit.jsonl")
     if host.operator_dir:
