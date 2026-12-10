@@ -206,6 +206,7 @@ class SimRobot:
         self.K = np.array([[fy, 0, W / 2], [0, fy, H / 2], [0, 0, 1.0]])
         self.caption = ""          # planner summary, top bar of recordings
         self.feed, self._panel = [], None   # (kind, text) shown in the recording's reasoning panel
+        self.panel_title = "Claude Fable 5.2 · razonamiento y herramientas"   # recordings of other agents change it
         self._rec = None
         self.viewer = None
         if viewer:
@@ -312,7 +313,7 @@ class SimRobot:
         title = ImageFont.truetype(os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf"), 14)
         img = Image.new("RGB", (2 * W, PANEL_H), (18, 18, 24))
         dr = ImageDraw.Draw(img)
-        dr.text((14, 8), "Claude Fable 5.2 · razonamiento y herramientas", font=title, fill=(220, 160, 110))
+        dr.text((14, 8), self.panel_title, font=title, fill=(220, 160, 110))
         dr.line([(14, 30), (2 * W - 14, 30)], fill=(60, 60, 75))
         # Wrap every entry, then show the newest lines that fit (bottom-up).
         lines = []
