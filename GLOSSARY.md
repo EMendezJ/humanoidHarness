@@ -19,6 +19,8 @@ Terms as this project uses them. Use these words in code, issues and docs.
 - Assisted run: a run in which the agent called `ask_operator`. It does not count toward `trusted`.
 - Final check: the agent's check of every task condition in a fresh image after `run_skill`, recorded with
   `confirm_run`. It decides the run together with the skill's own step checks (`ctx.step`).
+- Work pose: a fixed position of an object relative to the robot, with room for the arm to move. A skill's
+  first step brings the object there (proposed in `docs/adr/0009`).
 - Motion primitives: `motion.py`, class `Motion`. The perception, planning and execution behind the tools:
   pixel to 3D point, grasp plan, collision checks, joint trajectory. A tool runs one of them. A refusal is a
   `MotionError` with a reason code.
