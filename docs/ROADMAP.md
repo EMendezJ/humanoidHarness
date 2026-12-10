@@ -157,6 +157,26 @@ Done when: in sim, a skill goes from `new` to `trusted` after 2 unassisted succe
 own result disagrees with the final check, and is repaired by the agent. All of it with no access to the
 simulation's true state.
 
+### Furniture tools and the work pose (about 4 days)
+
+The design is in `docs/adr/0009`: the service plans contact with furniture, a skill chooses the contact that
+tolerates the most error, and a skill starts from a work pose.
+
+1. `grasp_handle`, `pull_until` and `push_until` in the service, tested by `selftest_drawer.py --tools`. Then
+   the guide tells agents to use them, and the `close_drawer` prompt states only the end condition.
+2. One benchmark run to check that an agent compiles drawer skills with these tools, and that the skills pass
+   the hidden seeds.
+3. `mover_base` in sim, and a work-pose step at the start of the drawer skills.
+4. Evaluate the waist on the crane as a way to reach the work pose without walking.
+
+Done when: drawer skills compiled by an agent pass the hidden seeds (unit moved up to 3 cm, 8 px depth error).
+
+Built so far (2026-12-10): steps 1 and 2. `selftest_drawer.py --tools` passes 12/12 on seeds 0 to 2 and on the
+hidden seeds 100 to 102. Claude Code with Opus compiled `close_drawer` with the new tools in 160 s and 25 turns
+($0.54 estimated, subscription), and the skill passed 3 of 3 hidden seeds. The run before the tools compiled
+nothing in 452 s ($1.92). The palm push of decision 2 is not built: the hooked grasp with `push_until` passed
+every seed.
+
 ### 3.4 FreeHand in a container (about half a day)
 
 Issue #3.
@@ -212,5 +232,8 @@ the 3.3 flow. Done when: as in Stages above.
   sequence or tool point if it does not.
 - A script that turns the ruler measurement from `check_real.py arm --aruco` into new `MOUNT_X`, `TCP_ALONG`
   and `OBJECT_RADIUS` values in `hand_model.py`, with a test for a known case.
+- `push_until` on the real robot needs a stop on resistance, for example from the joint tracking error. In sim
+  it stops when the hand slips off a drawer that reached its closed stop. On the real G1 the arm would push
+  the furniture instead.
 - `--record` fails in the container: the venv has no PIL (`ModuleNotFoundError: No module named 'PIL'`).
 - README "Pendientes": waist pitch, pinch grasp for flat objects, learned stereo depth, chess.

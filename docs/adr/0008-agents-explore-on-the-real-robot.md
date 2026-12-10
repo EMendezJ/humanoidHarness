@@ -1,6 +1,6 @@
 # 0008: Agents can explore on the real G1 with an operator present
 
-Date: 2026-12-09. Status: accepted (Pedro). EMendezJ confirms when this branch merges into `main`.
+Date: 2026-12-09. Status: accepted (Pedro and EMendezJ, 2026-12-10).
 
 ## Context
 

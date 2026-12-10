@@ -1,6 +1,6 @@
 # 0009: The service plans contact with furniture, and skills start from a work pose
 
-Date: 2026-12-09. Status: proposed (Pedro). EMendezJ reviews before anything is built.
+Date: 2026-12-09. Status: accepted (Pedro and EMendezJ, 2026-12-10).
 
 ## Context
 
