@@ -52,6 +52,10 @@ how the system finds the difference between what the skill says and what is true
 
 - A controller that runs with no agent at all (`python run_skill.py`) has only its own checks. Its result
   counts in the run log, but a mismatch with the truth stays hidden until an agent looks.
+- Trust comes from real use. The agent runs a new skill inside the task that needed it, with no rehearsal
+  runs first. In the first store_cups run with this flow (FreeHand Sol, 2026-12-09), a rehearsal cycle was
+  part of the extra $0.29 and 3.6 min, not measured apart. Many tasks cannot be rehearsed, such as pouring
+  water. A rehearsal exception is future work (`docs/ROADMAP.md`).
 - The first runs of a `new` skill can knock over or drop objects. The service safety limits (`WORKSPACE`,
   `SPEED_CAP`, `HAND_CLEARANCE`, the operator switch) stay active on every run. Step-by-step watching in
   `new` covers the rest.

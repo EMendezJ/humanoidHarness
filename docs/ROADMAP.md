@@ -202,6 +202,10 @@ the 3.3 flow. Done when: as in Stages above.
 
 ## Open items outside the main line
 
+- Rehearsal exception for new skills (ADR-0006): the agent rehearses a new skill only when a failure would
+  break or spill something, and the skill can undo itself, such as open and close. Today a new skill earns
+  trust only from real task runs.
+
 - Task 4, physical grasp in sim (branch `sim-physics-grasp`, commit `ead95e1`, paused): `SimRobot(physics=True)`
   works, but the simulated Revo2 does not hold a 6.6 cm can. The real-hand test before the first real pick
   decides the fix: capsule collision shapes for the fingers if the real hand holds the can, or a new closing

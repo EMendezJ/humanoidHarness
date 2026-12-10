@@ -44,15 +44,16 @@ A skill is a cache of a method that worked. It earns trust from its runs and los
 - `broken`: the last run failed, by its own checks or by your final check. Repair it before you use it again.
 
 A change to `controller.py` makes the skill `new`. A run that you confirmed is the only proof that a skill
-works: its own report can be wrong.
+works: its own report can be wrong. Trust comes from real use: the runs inside your tasks earn it, one task at a
+time.
 
 ## Do a task
 
 Split the task into steps. For each step, pick one way:
 
 1. A skill does it (see `skill_status`) and it is not `broken`: call `run_skill`, then do the final check.
-2. The step is the same every time, or it will be done many times: compile it as a skill (below), then call
-   `run_skill`. A step is the same every time when it works on something that stays in place, such as a
+2. The step is the same every time, or it will be done many times: compile it as a skill (below), then use it
+   in this task at once with `run_skill`. That run is its first run toward `trusted`. A step is the same every time when it works on something that stays in place, such as a
    drawer, a door or a button, with the same motion.
 3. The step changes every time, such as where loose objects lie or which one is which: do it with the robot
    tools (`find_objects`, `pick`, `place_at`).
@@ -129,12 +130,13 @@ Then run `try_skill` after a `reset_scene`. Fix the controller until it passes.
 
 Done when: `try_skill` prints OK from a fresh scene.
 
-### 4. Verify and earn trust
+### 4. Verify
 
 Call `verify_skill` with the task, the scene and 2 seeds. It tests the controller on scenes it never saw. If a
 run fails, read its error and its last calls, fix the controller, and verify again.
 
-Then build trust: `reset_scene`, `run_skill`, the final check and `confirm_run`, twice.
+The skill stays `new` after this step. Its trust comes later, from the tasks that use it.
 
-Done when: `verify_skill` prints `verificada` and `skill_status` shows the skill `trusted`. Then end with a
-short report: the skill name, what it does, the runs, and what it does not handle.
+Done when: `verify_skill` prints `verificada` and every run of the current controller is OK. Then return to
+the task, or, when the task was only "compile the skill X", end with a short report: the skill name, what it
+does, the runs, and what it does not handle.

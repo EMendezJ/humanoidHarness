@@ -90,14 +90,14 @@ Add `--record` to the last run of that command, so the result goes to `docs/meas
 
 Done when: the command prints "verificada" and every run is OK.
 
-## 5. Earn trust
+## 5. Hand it over
 
-Ask the person to restart the robot service, because it reads the skill list when it starts. Then, twice:
-call the `run_skill` tool, review the image of each step, check every condition of the task in a fresh `look`,
-and call `confirm_run` with the `run_id` and your verdict. Between runs, ask the person to put the scene back,
-or call `ask_operator` on the real robot.
+Ask the person to restart the robot service, because it reads the skill list when it starts. The skill starts
+`new`. It earns trust from real use: each time an agent runs it in a task with the `run_skill` tool, reviews the
+image of each step and records its final check with `confirm_run`. Two confirmed runs in a row make it
+`trusted`. No rehearsal runs are needed (ADR-0006).
 
-Done when: `python run_skill.py --status` shows the skill `trusted`. Then tell the person the skill name, the
+Done when: `python run_skill.py --status` lists the skill as `new`. Then tell the person the skill name, the
 runs, and what the controller does not handle.
 
 On the real robot the same loop holds with no simulator: a `trusted` skill becomes `broken` when a run fails,
